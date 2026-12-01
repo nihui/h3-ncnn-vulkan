@@ -4,6 +4,7 @@
 #include "lora.h"
 #include "reference_kv.h"
 #include "rough_graph.h"
+#include "transformer_tiles.h"
 #include "snake.h"
 
 #include <command.h>
@@ -172,10 +173,11 @@ ncnn::Net* H3ModelSet::prepare(std::string& error, Component component)
             net->set_weight_file_directory(temporary.string().c_str());
         }
     }
-    const bool rough = cache_ && (component == Component::TransformerCore || component == Component::ReferenceTransformerCore);
+    const bool transformer = component == Component::TransformerCore || component == Component::ReferenceTransformerCore;
+    const bool rough = cache_ && transformer;
     const std::string param = path + ".ncnn.param";
     int load_result;
-    if (rough || (lora_ && lora_->live(component)))
+    if (transformer || (lora_ && lora_->live(component)))
     {
         const auto core = read_memory_graph(error, param);
         if (!core)
@@ -183,6 +185,15 @@ ncnn::Net* H3ModelSet::prepare(std::string& error, Component component)
         auto graph = rough ? make_rough_graph(error, *core) : *core;
         if (!error.empty())
             return nullptr;
+        if (transformer)
+        {
+            if (!register_transformer_tiles(*net))
+            {
+                error = "cannot register transformer tiles";
+                return nullptr;
+            }
+            tile_transformer_graph(graph);
+        }
         if (lora_)
             lora_->add_live_graph(error, component, graph);
         if (!error.empty())

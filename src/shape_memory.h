@@ -61,6 +61,7 @@ struct AllocationLayout
     std::function<bool(std::string&, const std::string&)> cpu_bf16_support;
     std::function<std::array<uint64_t, 3>(std::string&, uint64_t, uint64_t, uint64_t)> cpu_gemm_tile_shape;
     std::function<std::array<uint64_t, 3>(std::string&, uint64_t, uint64_t, uint64_t, bool)> cpu_convolution_tile_shape;
+    uint64_t max_storage_buffer_range = 0;
     uint64_t buffer_alignment = 16;
     uint64_t memory_map_alignment = 16;
     uint64_t memory_requirement_alignment = 16;

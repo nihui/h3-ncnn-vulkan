@@ -4,6 +4,7 @@
 #include "h3_config.h"
 #include "lora.h"
 #include "rough_graph.h"
+#include "transformer_tiles.h"
 #include "scheduler.h"
 
 #include <algorithm>
@@ -454,6 +455,8 @@ MemoryPlan plan_memory(std::string& error, const std::string& model, const ncnn:
             if (!error.empty())
                 return false;
         }
+        if (component == Component::TransformerCore || component == Component::ReferenceTransformerCore)
+            tile_transformer_graph(inventory);
         if (lora)
             lora->add_live_graph(error, component, inventory);
         if (!error.empty())

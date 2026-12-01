@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "shape_memory.h"
+#include "transformer_tiles.h"
 #include "filesystem_utils.h"
 #include <algorithm>
 #include <filesystem>
@@ -177,6 +178,18 @@ struct Storage
     uint64_t bytes = 0, references = 0;
     bool external = false;
 };
+// ncnn binds the VkMat byte range, independently of its allocator block size.
+bool storage_buffer_fits(std::string& error, const AllocationLayout& layout, uint64_t bytes, const std::string& node)
+{
+    if (!layout.max_storage_buffer_range)
+        return true;
+    const uint64_t range = aligned_memory_bytes(error, bytes, 16);
+    if (error.empty() && range > layout.max_storage_buffer_range)
+        error = node + " requires a " + std::to_string(range) + "-byte storage buffer, device maxStorageBufferRange is "
+            + std::to_string(layout.max_storage_buffer_range);
+    return error.empty();
+}
+
 class GraphReplay
 {
 public:
@@ -292,6 +305,9 @@ private:
     {
         const uint64_t bytes = value.storage_bytes(error);
         if (!error.empty())
+            return {};
+
+        if (!storage_buffer_fits(error, layout_, bytes, node))
             return {};
 
         const uint64_t before = pool_.allocated_bytes();
@@ -962,6 +978,68 @@ private:
         if (!error.empty())
             return;
     }
+    void transformer_tiles(std::string& error, size_t index, const std::vector<Value>& inputs, std::vector<Value>& result)
+    {
+        const auto& node = graph_.nodes[index];
+        const auto begin = graph_.producers.find(tile_port(node.name, false, 0));
+        if (inputs.empty() || inputs[0].shape.dimensions.size() != 2 || inputs[0].shape.batch != 1
+            || begin == graph_.producers.end() || begin->second >= index)
+        {
+            error = "expected a token matrix at " + node.name;
+            return;
+        }
+        const uint64_t rows = inputs[0].shape.dimensions[1];
+        for (uint64_t first = 0; first < rows; first += kTransformerTileRows)
+        {
+            const uint64_t count = std::min<uint64_t>(kTransformerTileRows, rows - first);
+            for (size_t j = 0; j < inputs.size(); j++)
+            {
+                auto view = alias(error, inputs[j]);
+                if (j == 0)
+                    view.shape.dimensions[1] = count;
+                values_[tile_port(node.name, false, j)] = view;
+            }
+            for (size_t j = 0; j < node.outputs.size(); j++)
+            {
+                const auto port = tile_port(node.name, true, j);
+                const auto tile = evaluate(error, port);
+                if (!error.empty())
+                    return;
+                if (count == rows)
+                    result.push_back(tile);
+                else
+                {
+                    auto full = tile.shape;
+                    full.dimensions[1] = rows;
+                    full = full.packed();
+                    if (first == 0)
+                        result.push_back(allocate(error, full, node.name));
+                    if (tile.shape.packing != full.packing)
+                    {
+                        auto copy = tile.shape;
+                        copy.packing = full.packing;
+                        const auto packed = allocate(error, copy, node.name + " output packing");
+                        if (!error.empty())
+                            return;
+                        release(error, packed);
+                    }
+                }
+                if (!error.empty())
+                    return;
+            }
+            // The inner extractor retains its outputs until the end of the tile.
+            for (size_t j = 0; j < node.outputs.size(); j++)
+            {
+                const auto port = tile_port(node.name, true, j);
+                if (count != rows)
+                    release(error, values_.at(port));
+                values_.erase(port);
+            }
+            if (first + count < rows)
+                for (size_t j = begin->second; j < index; j++)
+                    visited_.erase(j);
+        }
+    }
     void execute(std::string& error, size_t index)
     {
         if (!visited_.insert(index).second)
@@ -1023,7 +1101,13 @@ private:
                 }
             }
         std::vector<Value> result;
-        if (node.type == "H3ReferenceKV")
+        if (node.type == "H3TransformerTiles")
+        {
+            transformer_tiles(error, index, inputs, result);
+            if (!error.empty())
+                return;
+        }
+        else if (node.type == "H3ReferenceKV")
         {
             for (size_t i = 0; i < 2; i++)
             {
@@ -2360,6 +2444,8 @@ WeightMemoryUsage plan_weight_memory(std::string& error, const std::vector<Weigh
         uint64_t group_cpu_cast = 0;
         for (uint64_t bytes : group.tensors)
         {
+            if (!storage_buffer_fits(error, layout, bytes, group.node + " weight"))
+                return {};
             result.packed_payload = add(error, result.packed_payload, bytes);
             if (!error.empty())
                 return {};

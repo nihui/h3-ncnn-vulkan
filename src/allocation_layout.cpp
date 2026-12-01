@@ -15,6 +15,9 @@ AllocationLayout query_allocation_layout(const ncnn::VulkanDevice* device, bool 
     result.winograd23 = false;
     result.winograd43 = false;
     const auto& info = device->info;
+    VkPhysicalDeviceProperties properties;
+    ncnn::vkGetPhysicalDeviceProperties(info.physical_device(), &properties);
+    result.max_storage_buffer_range = properties.limits.maxStorageBufferRange;
     result.discrete = info.type() == 0;
     result.buffer_alignment = info.buffer_offset_alignment();
     if (info.type() == 1)
