@@ -33,6 +33,7 @@ add_executable(h3-ncnn-vulkan
     matroska_input.cpp
     audio_io.cpp
     scheduler.cpp
+    attention_tiles.cpp
     transformer_tiles.cpp
     transformer.cpp
     vae.cpp

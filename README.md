@@ -150,25 +150,25 @@ The table gives estimated planning budgets with disk weight streaming, rounded u
 
 | Output resolution | Frames | Duration | RAM budget (MiB) | VRAM budget (MiB) |
 |---|---:|---:|---:|---:|
-| 640 × 352 | 56 | 2.33 s | 1664 | 1920 |
-| 640 × 352 | 124 | 5.17 s | 1664 | 2816 |
-| 640 × 352 | 243 | 10.13 s | 1664 | 4608 |
-| 832 × 480 | 56 | 2.33 s | 1664 | 2560 |
-| 832 × 480 | 124 | 5.17 s | 1664 | 4480 |
-| 832 × 480 | 243 | 10.13 s | 1664 | 7168 |
-| 1024 × 1024 | 124 | 5.17 s | 1664 | 9216 |
-| 1280 × 736 | 56 | 2.33 s | 1664 | 4480 |
-| 1280 × 736 | 124 | 5.17 s | 1664 | 8448 |
-| 1280 × 736 | 243 | 10.13 s | 1664 | 15488 |
-| 1920 × 1088 | 56 | 2.33 s | 3072 | 8576 |
-| 1920 × 1088 | 124 | 5.17 s | 3200 | 17408 |
-| 1920 × 1088 | 243 | 10.13 s | 3200 | 32896 |
-| 640 × 352 | 489 (joined) | 20.38 s | 1664 | 3840 |
-| 1280 × 736 | 489 (joined) | 20.38 s | 1792 | 12544 |
+| 640 × 352 | 56 | 2.33 s | 1664 | 1664 |
+| 640 × 352 | 124 | 5.17 s | 1664 | 2560 |
+| 640 × 352 | 243 | 10.13 s | 1664 | 3968 |
+| 832 × 480 | 56 | 2.33 s | 1664 | 2304 |
+| 832 × 480 | 124 | 5.17 s | 1664 | 3840 |
+| 832 × 480 | 243 | 10.13 s | 1664 | 6016 |
+| 1024 × 1024 | 124 | 5.17 s | 1664 | 7680 |
+| 1280 × 736 | 56 | 2.33 s | 1664 | 3840 |
+| 1280 × 736 | 124 | 5.17 s | 1664 | 7040 |
+| 1280 × 736 | 243 | 10.13 s | 1664 | 12672 |
+| 1920 × 1088 | 56 | 2.33 s | 3072 | 7040 |
+| 1920 × 1088 | 124 | 5.17 s | 3200 | 14336 |
+| 1920 × 1088 | 243 | 10.13 s | 3200 | 26752 |
+| 640 × 352 | 489 (joined) | 20.38 s | 1664 | 3328 |
+| 1280 × 736 | 489 (joined) | 20.38 s | 1792 | 10368 |
 
 The estimates use the prompt in the memory example below, 24 fps, the default 50 scheduler points, a portable BF16 modulation bank, rough mode 0 and WebM output. Single-segment rows use T2VA. Joined rows use FL2VA with four image keyframes and segments of 158, 158 and 175 frames.
 
-The DiT processes the feed-forward network and AdaLN expansion in tiles of up to 1024 token rows. Attention uses the full temporal context.
+The DiT processes the feed-forward network and AdaLN expansion in tiles of up to 1024 token rows. Attention processes up to 1024 query rows at a time. Each row attends to all keys and values. For long sequences, packed heads are unpacked in groups of up to eight. On devices using the standard attention kernel, the tile size adapts to the key sequence length to keep the score buffer within a 128 MiB target.
 
 The planner uses the ncnn graph, tensor sizes and allocation lifetimes on the selected Vulkan device, including DiT tiles, video VAE tiles and the modulation producer when a bank needs baking. The OS and Vulkan driver need additional capacity. With the bundled ncnn revision, mapped weight pages can stay resident during disk paging, so process RAM can exceed the planning budget.
 

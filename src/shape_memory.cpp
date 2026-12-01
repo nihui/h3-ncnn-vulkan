@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "shape_memory.h"
 #include "transformer_tiles.h"
+#include "attention_tiles.h"
 #include "filesystem_utils.h"
 #include <algorithm>
 #include <filesystem>
@@ -763,7 +764,7 @@ private:
         }
         if (node.type == "ResourceImageRows")
             return { first };
-        if (node.type == "SDPA")
+        if (node.type == "SDPA" || node.type == "H3AttentionTiles")
         {
             auto result = make({ checked_at(error, input, 2).dimensions[0], checked_at(error, first.dimensions, 1),
                                    checked_at(error, first.dimensions, 2) },
@@ -978,6 +979,94 @@ private:
         if (!error.empty())
             return;
     }
+    void gpu_attention(
+        std::string& error, const MemoryNode& node, const std::vector<MemoryShape>& input, std::vector<Value>& result)
+    {
+        if (input.size() < 3)
+        {
+            error = node.name + " requires query, key and value";
+            return;
+        }
+        const auto& q = input[0];
+        const auto& k = input[1];
+        const auto& v = input[2];
+        for (const auto* value : { &q, &k, &v })
+            if (value->dimensions.size() != 3 || !value->dimensions[1] || !value->dimensions[2]
+                || value->dimensions[1] > std::numeric_limits<int>::max()
+                || value->dimensions[2] > std::numeric_limits<int>::max())
+            {
+                error = node.name + " has an invalid attention shape";
+                return;
+            }
+        const auto out = outputs(error, node, input);
+        if (!error.empty())
+            return;
+
+        const int queries = int(q.dimensions[1]), keys = int(k.dimensions[1]), heads = int(q.dimensions[2]);
+        const bool flash = layout_.bf16 && layout_.flash_attention && q.dimensions[0] % 8 == 0
+            && v.dimensions[0] % 8 == 0 && v.dimensions[0] <= layout_.flash_output_limit;
+        AttentionTile tile { queries, heads };
+        if (node.type == "H3AttentionTiles" && q.dimensions[0] == 128 && k.dimensions[0] == 128
+            && v.dimensions[0] == 128 && q.dimensions[2] == k.dimensions[2] && q.dimensions[2] == v.dimensions[2])
+            tile = attention_tile(
+                queries, keys, heads, q.scalar_bytes, flash, q.packing != 1 || k.packing != 1 || v.packing != 1);
+        const bool tiled = tile.rows < queries || tile.heads < heads;
+        if (tiled)
+            result.push_back(allocate(error, out[0], node.name));
+        if (!error.empty())
+            return;
+
+        // Temporary allocations are freed after each group/tile. Replaying a
+        // full tile and its tail covers all allocation sizes in execution order.
+        for (int count : { tile.heads, heads % tile.heads })
+        {
+            if (!count)
+                continue;
+            std::vector<Value> unpacked;
+            if (node.type == "H3AttentionTiles")
+            {
+                for (const auto& value : input)
+                {
+                    if (value.packing == 1)
+                        continue;
+                    auto group = value.packed(false);
+                    if (tiled)
+                        group.dimensions[2] = count;
+                    unpacked.push_back(allocate(error, group, node.name + " head unpack"));
+                    if (!error.empty())
+                        return;
+                }
+            }
+            for (int rows : { tile.rows, queries % tile.rows })
+            {
+                if (!rows)
+                    continue;
+                if (flash)
+                {
+                    if (!tiled)
+                        result.push_back(allocate(error, out[0], node.name));
+                    continue;
+                }
+                const auto scores
+                    = allocate(error, shape({ uint64_t(keys), uint64_t(rows), uint64_t(count) }, q.scalar_bytes, false),
+                        node.name + " attention scores");
+                const auto reduction = shape({ uint64_t(rows), uint64_t(count) }, q.scalar_bytes, false);
+                const auto maximum = allocate(error, reduction, node.name + " softmax max");
+                const auto sum = allocate(error, reduction, node.name + " softmax sum");
+                if (!error.empty())
+                    return;
+                release(error, maximum);
+                release(error, sum);
+                if (!tiled)
+                    result.push_back(allocate(error, out[0], node.name));
+                release(error, scores);
+                if (!error.empty())
+                    return;
+            }
+            for (const auto& value : unpacked)
+                release(error, value);
+        }
+    }
     void transformer_tiles(std::string& error, size_t index, const std::vector<Value>& inputs, std::vector<Value>& result)
     {
         const auto& node = graph_.nodes[index];
@@ -1086,7 +1175,8 @@ private:
         if (layout_.gpu)
             for (size_t i = 0; i < input_shapes.size(); i++)
             {
-                auto desired = input_shapes[i].packed(node.type != "SDPA");
+                auto desired
+                    = node.type == "H3AttentionTiles" ? input_shapes[i] : input_shapes[i].packed(node.type != "SDPA");
                 if (layout_.bf16 && (node.integer(error, 31) & 4) && node.type != "Packing")
                     desired.scalar_bytes = 4;
                 if (desired.packing != input_shapes[i].packing || desired.scalar_bytes != input_shapes[i].scalar_bytes)
@@ -1101,7 +1191,13 @@ private:
                 }
             }
         std::vector<Value> result;
-        if (node.type == "H3TransformerTiles")
+        if (layout_.gpu && !request_.external_operators && (node.type == "SDPA" || node.type == "H3AttentionTiles"))
+        {
+            gpu_attention(error, node, input_shapes, result);
+            if (!error.empty())
+                return;
+        }
+        else if (node.type == "H3TransformerTiles")
         {
             transformer_tiles(error, index, inputs, result);
             if (!error.empty())
@@ -1231,41 +1327,6 @@ private:
                 {
                     gemm_scratch.push_back(
                         allocate(error, shape({ count }, layout_.bf16 ? 2 : 4, false), node.name + " bias unpack"));
-                    if (!error.empty())
-                        return;
-                }
-            }
-            std::vector<Value> attention_scratch;
-            if (!request_.external_operators && layout_.gpu && node.type == "SDPA")
-            {
-                const auto& q = input_shapes[0];
-                const auto& k = input_shapes[1];
-                const auto& v = input_shapes[2];
-                const bool flash = layout_.bf16 && layout_.flash_attention && q.dimensions[0] % 8 == 0
-                    && v.dimensions[0] % 8 == 0 && v.dimensions[0] <= layout_.flash_output_limit;
-                if (!flash)
-                {
-                    attention_scratch.push_back(allocate(error,
-                        shape({ k.dimensions[1], q.dimensions[1], q.dimensions[2] }, q.scalar_bytes, false),
-                        node.name + " attention scores"));
-                    if (!error.empty())
-                        return;
-
-                    const auto maximum = allocate(error,
-                        shape({ q.dimensions[1], q.dimensions[2] }, q.scalar_bytes, false), node.name + " softmax max");
-                    if (!error.empty())
-                        return;
-
-                    const auto total = allocate(error,
-                        shape({ q.dimensions[1], q.dimensions[2] }, q.scalar_bytes, false), node.name + " softmax sum");
-                    if (!error.empty())
-                        return;
-
-                    release(error, maximum);
-                    if (!error.empty())
-                        return;
-
-                    release(error, total);
                     if (!error.empty())
                         return;
                 }
@@ -1481,14 +1542,12 @@ private:
                         return;
                 }
             }
-            if (!request_.external_operators && node.type == "SDPA")
+            if (!request_.external_operators && !layout_.gpu && (node.type == "SDPA" || node.type == "H3AttentionTiles"))
             {
                 const auto& q = input_shapes[0];
                 const auto& k = input_shapes[1];
                 const auto& v = input_shapes[2];
-                const bool flash = layout_.gpu && layout_.bf16 && layout_.flash_attention && q.dimensions[0] % 8 == 0
-                    && v.dimensions[0] % 8 == 0 && v.dimensions[0] <= layout_.flash_output_limit;
-                if (!layout_.gpu && layout_.cpu_attention_tiled && q.dimensions[1] > 1)
+                if (layout_.cpu_attention_tiled && q.dimensions[1] > 1)
                 {
                     const uint64_t lane = std::max<uint32_t>(layout_.cpu_vector_width, 2), tm = lane;
                     const uint64_t h = q.dimensions[0], d = v.dimensions[0], rows = k.dimensions[1],
@@ -1533,12 +1592,12 @@ private:
                                  input_shapes[3].dimensions.size() > 2 ? input_shapes[3].dimensions[2] : 1 },
                             static_cast<uint32_t>(mask_scalar));
                 }
-                else if (!layout_.gpu && !flash)
+                else
                 {
                     // The generic CPU fallback holds the full score tensor for all heads.
                     const uint64_t heads = q.dimensions[2];
                     scratch.push_back(allocate(error,
-                        shape({ k.dimensions[1], q.dimensions[1], heads }, layout_.gpu ? q.scalar_bytes : 4, false),
+                        shape({ k.dimensions[1], q.dimensions[1], heads }, 4, false),
                         node.name + " attention scores"));
                     if (!error.empty())
                         return;
@@ -1555,13 +1614,6 @@ private:
                 }
             }
             for (const auto& value : scratch)
-            {
-                release(error, value);
-                if (!error.empty())
-                    return;
-            }
-
-            for (const auto& value : attention_scratch)
             {
                 release(error, value);
                 if (!error.empty())

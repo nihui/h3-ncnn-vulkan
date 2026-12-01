@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "transformer_tiles.h"
+#include "attention_tiles.h"
 
 #include <blob.h>
 #include <command.h>
@@ -152,7 +153,8 @@ ncnn::Layer* create_tiles(void* net)
 
 bool register_transformer_tiles(ncnn::Net& net)
 {
-    return net.register_custom_layer("H3TransformerTiles", create_tiles, nullptr, &net) == 0;
+    return register_attention_tiles(net)
+        && net.register_custom_layer("H3TransformerTiles", create_tiles, nullptr, &net) == 0;
 }
 
 void tile_transformer_graph(MemoryGraph& graph)
@@ -160,6 +162,15 @@ void tile_transformer_graph(MemoryGraph& graph)
     std::vector<MemoryNode> nodes;
     for (size_t i = 0; i < graph.nodes.size();)
     {
+        auto& node = graph.nodes[i];
+        const auto disabled = [&](int key)
+        {
+            const auto p = node.parameters.find(key);
+            return p == node.parameters.end() || p->second == "0";
+        };
+        if (node.type == "SDPA" && node.inputs.size() == 3 && node.outputs.size() == 1 && disabled(5) && disabled(7)
+            && disabled(18))
+            node.type = "H3AttentionTiles";
         const size_t n = region_length(graph.nodes, i);
         if (!n)
         {
