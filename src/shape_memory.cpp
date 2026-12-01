@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "shape_memory.h"
-#include "transformer_tiles.h"
 #include "attention_tiles.h"
+#include "h3_config.h"
+#include "transformer_tiles.h"
 #include "filesystem_utils.h"
 #include <algorithm>
 #include <filesystem>
@@ -1003,11 +1004,12 @@ private:
             return;
 
         const int queries = int(q.dimensions[1]), keys = int(k.dimensions[1]), heads = int(q.dimensions[2]);
-        const bool flash = layout_.bf16 && layout_.flash_attention && q.dimensions[0] % 8 == 0
+        const bool flash = layout_.bf16 && layout_.flash_output_limit && q.dimensions[0] % 8 == 0
             && v.dimensions[0] % 8 == 0 && v.dimensions[0] <= layout_.flash_output_limit;
         AttentionTile tile { queries, heads };
-        if (node.type == "H3AttentionTiles" && q.dimensions[0] == 128 && k.dimensions[0] == 128
-            && v.dimensions[0] == 128 && q.dimensions[2] == k.dimensions[2] && q.dimensions[2] == v.dimensions[2])
+        if (node.type == "H3AttentionTiles" && q.dimensions[0] == kDiTHeadWidth && k.dimensions[0] == kDiTHeadWidth
+            && v.dimensions[0] == kDiTHeadWidth && q.dimensions[2] == k.dimensions[2]
+            && q.dimensions[2] == v.dimensions[2])
             tile = attention_tile(
                 queries, keys, heads, q.scalar_bytes, flash, q.packing != 1 || k.packing != 1 || v.packing != 1);
         const bool tiled = tile.rows < queries || tile.heads < heads;
@@ -1070,7 +1072,7 @@ private:
     void transformer_tiles(std::string& error, size_t index, const std::vector<Value>& inputs, std::vector<Value>& result)
     {
         const auto& node = graph_.nodes[index];
-        const auto begin = graph_.producers.find(tile_port(node.name, false, 0));
+        const auto begin = graph_.producers.find(tile_input_name(node.name, 0));
         if (inputs.empty() || inputs[0].shape.dimensions.size() != 2 || inputs[0].shape.batch != 1
             || begin == graph_.producers.end() || begin->second >= index)
         {
@@ -1086,11 +1088,11 @@ private:
                 auto view = alias(error, inputs[j]);
                 if (j == 0)
                     view.shape.dimensions[1] = count;
-                values_[tile_port(node.name, false, j)] = view;
+                values_[tile_input_name(node.name, j)] = view;
             }
             for (size_t j = 0; j < node.outputs.size(); j++)
             {
-                const auto port = tile_port(node.name, true, j);
+                const auto port = tile_output_name(node.name, j);
                 const auto tile = evaluate(error, port);
                 if (!error.empty())
                     return;
@@ -1119,10 +1121,16 @@ private:
             // The inner extractor retains its outputs until the end of the tile.
             for (size_t j = 0; j < node.outputs.size(); j++)
             {
-                const auto port = tile_port(node.name, true, j);
+                const auto port = tile_output_name(node.name, j);
+                const auto output = values_.find(port);
+                if (output == values_.end())
+                {
+                    error = "missing transformer tile output " + port;
+                    return;
+                }
                 if (count != rows)
-                    release(error, values_.at(port));
-                values_.erase(port);
+                    release(error, output->second);
+                values_.erase(output);
             }
             if (first + count < rows)
                 for (size_t j = begin->second; j < index; j++)

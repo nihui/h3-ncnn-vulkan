@@ -12,9 +12,6 @@ namespace h3
 {
 namespace
 {
-constexpr int kHeadWidth = 128;
-constexpr int kHeads = 56;
-
 class CacheLayer : public ncnn::Layer
 {
 public:
@@ -41,9 +38,9 @@ public:
         crop_->vkdev = vkdev;
         concat_->vkdev = vkdev;
         ncnn::ParamDict crop_params;
-        crop_params.set(3, kHeadWidth);
+        crop_params.set(3, kDiTHeadWidth);
         crop_params.set(4, -233);
-        crop_params.set(5, kHeads);
+        crop_params.set(5, kDiTHeads);
         ncnn::ParamDict concat_params;
         concat_params.set(0, 1);
         if (crop_->load_param(crop_params) || concat_->load_param(concat_params)
@@ -86,9 +83,9 @@ bool slice_rows(ncnn::Layer& crop, const ncnn::VkMat& source, int start, int cou
 {
     ncnn::ParamDict params;
     params.set(1, start);
-    params.set(3, kHeadWidth);
+    params.set(3, kDiTHeadWidth);
     params.set(4, count);
-    params.set(5, kHeads);
+    params.set(5, kDiTHeads);
     return crop.load_param(params) == 0 && crop.forward(source, target, command, options) == 0 && !target.empty();
 }
 }
@@ -119,7 +116,7 @@ bool ReferenceKVCache::begin(std::string& error, const ncnn::VulkanDevice* devic
     }
     if (!reuse_)
     {
-        const uint64_t payload = uint64_t(prefix_rows + cached_audio) * kDiTBlocks * (2 * kHeads * kHeadWidth * 2);
+        const uint64_t payload = uint64_t(prefix_rows + cached_audio) * kDiTBlocks * (2 * kDiTHeads * kDiTHeadWidth * 2);
         if (payload > limit_)
         {
             error = "rough K/V needs at least " + std::to_string((payload + kMiB - 1) / kMiB)
@@ -178,8 +175,8 @@ int ReferenceKVCache::forward(int index, const std::vector<ncnn::VkMat>& inputs,
     for (int i = 0; i < 2; i++)
     {
         ncnn::VkMat value = inputs[i];
-        if (value.dims != 3 || value.w != kHeadWidth || value.h != (reuse_ ? query_rows(active_rows) : total)
-            || value.c * value.elempack != kHeads || value.elembits() != 16)
+        if (value.dims != 3 || value.w != kDiTHeadWidth || value.h != (reuse_ ? query_rows(active_rows) : total)
+            || value.c * value.elempack != kDiTHeads || value.elembits() != 16)
             return -1;
 
         auto& prefix = entry.prefix[i];

@@ -23,7 +23,7 @@ add_executable(h3-ncnn-vulkan
     condition_tables.cpp
     modulation_builder.cpp
     reference_kv.cpp
-    rough_graph.cpp
+    transformer_graph.cpp
     tokenizer.cpp
     text_encoder.cpp
     vision.cpp

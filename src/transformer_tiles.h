@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
-#include "shape_memory.h"
+#include <cstddef>
+#include <string>
 
 namespace ncnn
 {
@@ -11,11 +12,15 @@ class Net;
 namespace h3
 {
 constexpr int kTransformerTileRows = 1024;
-void tile_transformer_graph(MemoryGraph& graph);
 bool register_transformer_tiles(ncnn::Net& net);
 
-inline std::string tile_port(const std::string& name, bool output, size_t i)
+inline std::string tile_input_name(const std::string& layer, size_t index)
 {
-    return name + (output ? "_out" : "_in") + std::to_string(i);
+    return layer + "_in" + std::to_string(index);
+}
+
+inline std::string tile_output_name(const std::string& layer, size_t index)
+{
+    return layer + "_out" + std::to_string(index);
 }
 }

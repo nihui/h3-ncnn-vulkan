@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-#include "rough_graph.h"
+#include "transformer_graph.h"
+#include "transformer_tiles.h"
 #include "h3_config.h"
 
 #include <sstream>
@@ -8,6 +9,13 @@ namespace h3
 {
 namespace
 {
+void append_node(MemoryGraph& graph, MemoryNode&& node)
+{
+    for (const auto& output : node.outputs)
+        graph.producers.emplace(output, graph.nodes.size());
+    graph.nodes.push_back(std::move(node));
+}
+
 bool add_fanout(std::string& error, MemoryGraph& result, std::vector<MemoryNode>& nodes)
 {
     struct Buffer
@@ -56,19 +64,13 @@ bool add_fanout(std::string& error, MemoryGraph& result, std::vector<MemoryNode>
         splits[buffer.producer].push_back(std::move(split));
     }
 
-    const auto append = [&](MemoryNode&& node) {
-        for (const auto& output : node.outputs)
-            result.producers.emplace(output, result.nodes.size());
-        result.nodes.push_back(std::move(node));
-    };
     for (size_t i = 0; i < nodes.size(); i++)
     {
-        append(std::move(nodes[i]));
+        append_node(result, std::move(nodes[i]));
         for (auto& split : splits[i])
-            append(std::move(split));
+            append_node(result, std::move(split));
     }
     return true;
-}
 }
 
 MemoryGraph make_rough_graph(std::string& error, const MemoryGraph& core)
@@ -166,11 +168,95 @@ MemoryGraph make_rough_graph(std::string& error, const MemoryGraph& core)
     MemoryGraph result;
     result.loading_source_mapping = core.loading_source_mapping;
     if (!add_fanout(error, result, nodes))
-        return {};
+        return { };
     return result;
 }
 
-std::string rough_graph_param(const MemoryGraph& graph)
+bool parameter_enabled(const MemoryNode& node, int key)
+{
+    const auto it = node.parameters.find(key);
+    return it != node.parameters.end() && it->second != "0";
+}
+
+bool row_gemm(const MemoryNode& node)
+{
+    // Dynamic, untransposed A and a two-dimensional, untransposed output.
+    return node.type == "Gemm" && !parameter_enabled(node, 2) && !parameter_enabled(node, 4)
+        && !parameter_enabled(node, 11) && !parameter_enabled(node, 14);
+}
+
+size_t tiled_region_length(const std::vector<MemoryNode>& nodes, size_t i)
+{
+    const auto& up = nodes[i];
+    if (i + 1 >= nodes.size() || !row_gemm(up) || up.outputs.size() != 1)
+        return 0;
+    const auto& slice = nodes[i + 1];
+    const auto axis = slice.parameters.find(1);
+    if (slice.type != "Slice" || slice.inputs != up.outputs || axis == slice.parameters.end() || axis->second != "1")
+        return 0;
+    // AdaLN expands the selector and splits six modulation vectors.
+    if (up.inputs.size() == 3 && !parameter_enabled(up, 5) && !parameter_enabled(up, 6)
+        && up.name.compare(0, 6, "adaln_") == 0 && slice.outputs.size() == 6)
+        return 2;
+    // FFN regions include both projections and the gated activation.
+    if (up.inputs.size() != 1 || !parameter_enabled(up, 5) || slice.outputs.size() != 2 || i + 4 >= nodes.size())
+        return 0;
+    const auto& swish = nodes[i + 2];
+    const auto& mul = nodes[i + 3];
+    const auto& down = nodes[i + 4];
+    if (swish.type != "Swish" || swish.inputs != std::vector<std::string> { slice.outputs[1] }
+        || swish.outputs.size() != 1 || mul.type != "BinaryOp"
+        || mul.inputs != std::vector<std::string> { slice.outputs[0], swish.outputs[0] } || mul.outputs.size() != 1
+        || !row_gemm(down) || !parameter_enabled(down, 5) || down.inputs != mul.outputs || down.outputs.size() != 1)
+        return 0;
+    return 5;
+}
+}
+
+void prepare_transformer_graph(std::string& error, MemoryGraph& graph, bool rough)
+{
+    if (rough)
+    {
+        graph = make_rough_graph(error, graph);
+        if (!error.empty())
+            return;
+    }
+
+    std::vector<MemoryNode> source;
+    source.swap(graph.nodes);
+    graph.producers.clear();
+    for (size_t i = 0; i < source.size();)
+    {
+        auto& node = source[i];
+        if (node.type == "SDPA" && node.inputs.size() == 3 && node.outputs.size() == 1 && !parameter_enabled(node, 5)
+            && !parameter_enabled(node, 7) && !parameter_enabled(node, 18))
+            node.type = "H3AttentionTiles";
+        const size_t n = tiled_region_length(source, i);
+        if (!n)
+        {
+            append_node(graph, std::move(source[i++]));
+            continue;
+        }
+
+        // Leave the original layers in weight-file order. Each tile extractor
+        // binds their private inputs and evaluates only this region of the net.
+        auto& first = source[i];
+        auto& last = source[i + n - 1];
+        MemoryNode tile { "H3TransformerTiles", first.name + "_tiles", first.inputs, last.outputs, { }, { } };
+        for (size_t j = 0; j < first.inputs.size(); j++)
+        {
+            first.inputs[j] = tile_input_name(tile.name, j);
+            append_node(graph, { "Input", first.inputs[j], { }, { first.inputs[j] }, { }, { } });
+        }
+        for (size_t j = 0; j < last.outputs.size(); j++)
+            last.outputs[j] = tile_output_name(tile.name, j);
+        for (size_t j = 0; j < n; j++)
+            append_node(graph, std::move(source[i++]));
+        append_node(graph, std::move(tile));
+    }
+}
+
+std::string graph_param(const MemoryGraph& graph)
 {
     std::ostringstream out;
     out << "7767517\n" << graph.nodes.size() << ' ' << graph.producers.size() << '\n';

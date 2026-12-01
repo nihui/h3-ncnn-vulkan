@@ -25,15 +25,15 @@ AttentionTile attention_tile(int queries, int keys, int heads, size_t scalar_byt
     {
         // The cross-attention pipeline allocates scores for every key in the tile.
         // Round up one row for ncnn's 16-byte channel alignment.
-        const uint64_t score_budget = 128 * 1024 * 1024;
+        const uint64_t score_budget = 128 * kMiB;
         const uint64_t row_bytes = (uint64_t(keys) * scalar_bytes + 15) / 16 * 16;
         const uint64_t head_rows = score_budget / row_bytes;
         if (uint64_t(rows) * heads > head_rows)
         {
-            heads = int(std::max<uint64_t>(1, std::min<uint64_t>(std::min(group_heads, heads), head_rows)));
+            heads = static_cast<int>(std::clamp<uint64_t>(head_rows, 1, std::min(group_heads, heads)));
             if (packed)
                 heads = std::max(4, heads / 4 * 4);
-            rows = int(std::max<uint64_t>(1, std::min<uint64_t>(rows, head_rows / heads)));
+            rows = static_cast<int>(std::clamp<uint64_t>(head_rows / heads, 1, rows));
             if (rows >= 16)
                 rows = rows / 16 * 16;
         }
@@ -74,8 +74,8 @@ public:
     int create_pipeline(const ncnn::Option& opt) override
     {
         sdpa_->vkdev = vkdev;
-        const auto layout = query_allocation_layout(vkdev, opt.use_bf16_storage || opt.use_bf16_packed);
-        flash_ = layout.flash_attention && layout.flash_output_limit >= 128;
+        const bool bf16 = opt.use_bf16_storage || opt.use_bf16_packed;
+        flash_attention_ = flash_attention_output_limit(vkdev, bf16) >= kDiTHeadWidth;
         return sdpa_->create_pipeline(opt);
     }
 
@@ -101,10 +101,10 @@ public:
         const size_t scalar = q.elemsize / q.elempack;
         const bool packed = q.elempack != 1 || k.elempack != 1 || v.elempack != 1;
         AttentionTile tile { q.h, heads };
-        if (q.w == 128 && k.w == 128 && v.w == 128 && k.c * k.elempack == heads && v.c * v.elempack == heads
-            && (q.elempack == 1 || q.elempack == 4) && (k.elempack == 1 || k.elempack == 4)
+        if (q.w == kDiTHeadWidth && k.w == kDiTHeadWidth && v.w == kDiTHeadWidth && k.c * k.elempack == heads
+            && v.c * v.elempack == heads && (q.elempack == 1 || q.elempack == 4) && (k.elempack == 1 || k.elempack == 4)
             && (v.elempack == 1 || v.elempack == 4))
-            tile = attention_tile(q.h, k.h, heads, scalar, flash_, packed);
+            tile = attention_tile(q.h, k.h, heads, scalar, flash_attention_, packed);
 
         auto workspace = opt;
         workspace.blob_vkallocator = opt.workspace_vkallocator;
@@ -117,9 +117,9 @@ public:
             return result;
         };
 
-        std::vector<ncnn::VkMat> inputs(3), output(1);
         if (tile.rows == q.h && tile.heads == heads)
         {
+            std::vector<ncnn::VkMat> inputs(in.size());
             for (size_t i = 0; i < in.size(); i++)
             {
                 inputs[i] = unpack(in[i]);
@@ -137,6 +137,7 @@ public:
             const int count = std::min(tile.heads, heads - head);
             // Unpack complete head planes. The row views below keep their original stride.
             const auto queries = unpack(attention_view(q, head, count, 0, q.h));
+            std::vector<ncnn::VkMat> inputs(3), output(1);
             inputs[1] = unpack(attention_view(k, head, count, 0, k.h));
             inputs[2] = unpack(attention_view(v, head, count, 0, v.h));
             if (queries.empty() || inputs[1].empty() || inputs[2].empty())
@@ -155,13 +156,10 @@ public:
                 row += rows;
                 // Flash attention has no per-query scratch. Submit at group boundaries
                 // to release the unpacked heads, or per query tile to recycle scores.
-                const bool flush = row == q.h ? head + count < heads : !flash_;
+                const bool flush = row == q.h ? head + count < heads : !flash_attention_;
                 if (flush && (cmd.submit_and_wait() || cmd.reset()))
                     return -1;
             }
-            // Drop these views before allocating the next group's unpacked heads.
-            for (auto& input : inputs)
-                input.release();
             head += count;
         }
         return 0;
@@ -169,7 +167,7 @@ public:
 
 private:
     std::unique_ptr<ncnn::Layer> sdpa_;
-    bool flash_ = false;
+    bool flash_attention_ = false;
 };
 
 ncnn::Layer* create_attention_tiles(void*)
