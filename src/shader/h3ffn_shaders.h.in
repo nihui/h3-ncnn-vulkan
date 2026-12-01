@@ -1,0 +1,12 @@
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+
+namespace h3
+{
+namespace
+{
+const char ffn_shader[] = R"h3glsl(@h3ffn@)h3glsl";
+const char ffn_sg_shader[] = R"h3glsl(@h3ffn_sg@)h3glsl";
+const char ffn_cm_shader[] = R"h3glsl(@h3ffn_cm@)h3glsl";
+}
+}

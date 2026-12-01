@@ -2,6 +2,7 @@
 #include "shape_memory.h"
 #include "attention_tiles.h"
 #include "h3_config.h"
+#include "h3ffn.h"
 #include "transformer_tiles.h"
 #include "filesystem_utils.h"
 #include <algorithm>
@@ -192,14 +193,39 @@ bool storage_buffer_fits(std::string& error, const AllocationLayout& layout, uin
     return error.empty();
 }
 
+// The high adapter is read directly by the epilogue. Only base and low
+// projections use cooperative matrix weight panels.
+std::array<uint64_t, 3> ffn_weight_elements(std::string& error, const AllocationLayout& layout,
+    int rows, uint64_t k, uint64_t n, bool gate, uint64_t rank)
+{
+    const uint64_t stride = aligned_memory_bytes(error, rank, 4);
+    const uint64_t banks = gate ? 2 : 1;
+    const auto columns = [&](uint64_t width, bool paired, bool live)
+    {
+        if (!layout.ffn_weight_columns)
+            return width;
+        if (rows > 0 && k <= INT32_MAX && width <= INT32_MAX)
+        {
+            const int padded = layout.ffn_weight_columns(rows, int(k), int(width), paired, live);
+            if (padded > 0 && uint64_t(padded) >= width)
+                return uint64_t(padded);
+        }
+        error = "invalid FFN weight dimensions";
+        return uint64_t(0);
+    };
+    return { multiply(error, multiply(error, banks, columns(n, gate, rank != 0)), k),
+        rank ? multiply(error, columns(stride, false, false), k) : 0, multiply(error, multiply(error, banks, n), stride) };
+}
+
 class GraphReplay
 {
 public:
-    GraphReplay(
-        std::string& error, const MemoryGraph& graph, const GraphMemoryRequest& request, const AllocationLayout& layout)
+    GraphReplay(std::string& error, const MemoryGraph& graph, const GraphMemoryRequest& request,
+        const AllocationLayout& layout, const WeightPlacements* placements)
         : graph_(graph)
         , request_(request)
         , layout_(layout)
+        , placements_(placements)
         , pool_(error, 16 * MiB, layout)
     {
     }
@@ -299,6 +325,7 @@ public:
             return {};
 
         usage_.visited_nodes = visited_.size();
+        usage_.executions = request_.executions;
         return usage_;
     }
 
@@ -1069,6 +1096,89 @@ private:
                 release(error, value);
         }
     }
+    void transformer_ffn(std::string& error, const MemoryNode& node, const MemoryShape& x, std::vector<Value>& result)
+    {
+        const uint64_t d = node.integer(error, 0), f = node.integer(error, 1);
+        const int cap = node.integer(error, 2), keep = node.integer(error, 7, 3);
+        const int ranks[2] = { int(node.integer(error, 3)), int(node.integer(error, 4)) };
+        if (!layout_.gpu || !layout_.bf16 || x.dimensions.size() != 2 || x.dimensions[0] != d
+            || x.scalar_bytes != 2 || cap <= 0 || keep < 0 || keep > 3 || ranks[0] < 0 || ranks[1] < 0)
+        {
+            error = "unsupported FFN allocation at " + node.name;
+            return;
+        }
+        const uint64_t rows = x.dimensions[1];
+        const uint64_t rank = aligned_memory_bytes(error, std::max(ranks[0], ranks[1]), 4);
+        const uint64_t tile = ffn_tile_rows(int(rows), cap, std::max({ d, f, rank }), layout_.max_storage_buffer_range);
+        if (!tile)
+        {
+            error = "no legal FFN row tile at " + node.name;
+            return;
+        }
+        result.push_back(allocate(error, shape({ d, rows }, 2, true), node.name));
+        std::vector<Value> workspace;
+        workspace.push_back(allocate(error, shape({ f, tile }, 2, false), node.name + " gated activation"));
+        if (rank)
+            workspace.push_back(allocate(error, shape({ rank, tile }, 2, false), node.name + " LoRA rank"));
+        if (!error.empty())
+            return;
+
+        // A retained deferred tensor is resolved into the streaming pool, then
+        // cloned into the same allocator as the FFN workspace, once per forward.
+        const size_t down = ranks[0] ? 3 : 1;
+        const auto record = [&](const std::string& suffix, std::vector<size_t> tensors)
+        {
+            const std::string name = node.name + " " + suffix;
+            usage_.weight_sources[name] = node.name;
+            usage_.weight_tensor_selection[name] = std::move(tensors);
+            usage_.execution_order.push_back(name);
+        };
+        std::array<std::vector<size_t>, 2> base, low;
+        for (int i = 0; i < 2; i++)
+        {
+            const size_t first = i ? down : 0;
+            const bool retain = tile < rows && (keep & (1 << i));
+            const auto elements = retain && placements_
+                ? ffn_weight_elements(error, layout_, cap, i ? f : d, i ? d : f, i == 0, ranks[i])
+                : std::array<uint64_t, 3> {};
+            if (!error.empty())
+                return;
+            for (size_t j = 0; j < (ranks[i] ? 3u : 1u); j++)
+            {
+                const size_t index = first + j;
+                if (retain)
+                {
+                    record("_prepare_" + std::to_string(index), { index });
+                    if (!placements_)
+                        continue;
+                    const auto it = placements_->find(node.name);
+                    if (it == placements_->end() || index >= it->second.size())
+                    {
+                        error = "missing FFN weight placement at " + node.name;
+                        return;
+                    }
+                    if (it->second[index] != 0)
+                        workspace.push_back(allocate(error, shape({ elements[j] }, 2, false), node.name + " retained weight"));
+                }
+                else
+                    (j == 1 ? low[i] : base[i]).push_back(index);
+            }
+        }
+        for (uint64_t first = 0; first < rows; first += tile)
+        {
+            usage_.ffn_tiles++;
+            for (int i = 0; i < 2; i++)
+            {
+                if (!low[i].empty())
+                    record(i ? "_down_rank" : "_up_rank", low[i]);
+                if (!base[i].empty())
+                    record(i ? "_down" : "_gate", base[i]);
+            }
+        }
+        for (const auto& value : workspace)
+            release(error, value);
+    }
+
     void transformer_tiles(std::string& error, size_t index, const std::vector<Value>& inputs, std::vector<Value>& result)
     {
         const auto& node = graph_.nodes[index];
@@ -1159,7 +1269,8 @@ private:
             return;
         }
         std::vector<Value> layout_copies;
-        usage_.execution_order.push_back(node.name);
+        if (node.type != "H3FFN")
+            usage_.execution_order.push_back(node.name);
         if (!layout_.gpu && !request_.external_operators && node.type != "ResourceKV"
             && node.type != "ResourceImageRows")
         {
@@ -1183,8 +1294,8 @@ private:
         if (layout_.gpu)
             for (size_t i = 0; i < input_shapes.size(); i++)
             {
-                auto desired
-                    = node.type == "H3AttentionTiles" ? input_shapes[i] : input_shapes[i].packed(node.type != "SDPA");
+                auto desired = node.type == "H3AttentionTiles" || node.type == "H3FFN"
+                    ? input_shapes[i] : input_shapes[i].packed(node.type != "SDPA");
                 if (layout_.bf16 && (node.integer(error, 31) & 4) && node.type != "Packing")
                     desired.scalar_bytes = 4;
                 if (desired.packing != input_shapes[i].packing || desired.scalar_bytes != input_shapes[i].scalar_bytes)
@@ -1202,6 +1313,17 @@ private:
         if (layout_.gpu && !request_.external_operators && (node.type == "SDPA" || node.type == "H3AttentionTiles"))
         {
             gpu_attention(error, node, input_shapes, result);
+            if (!error.empty())
+                return;
+        }
+        else if (node.type == "H3FFN")
+        {
+            if (inputs.size() != 1)
+            {
+                error = "expected an FFN input at " + node.name;
+                return;
+            }
+            transformer_ffn(error, node, input_shapes[0], result);
             if (!error.empty())
                 return;
         }
@@ -1675,6 +1797,7 @@ private:
     const MemoryGraph& graph_;
     const GraphMemoryRequest& request_;
     const AllocationLayout& layout_;
+    const WeightPlacements* placements_;
     AllocationPool pool_;
     std::map<std::string, Value> values_;
     std::vector<Storage> storage_;
@@ -1828,7 +1951,7 @@ void inspect_weight_storage(std::string& error, const std::string& path, MemoryG
     for (const auto& node : graph.nodes)
     {
         uint64_t source_mapping = 0;
-        const auto consume = [&](uint64_t elements, bool tagged) -> void
+        const auto consume = [&](uint64_t elements, bool tagged, const std::string* owner = nullptr) -> void
         {
             uint64_t payload = multiply(error, elements, 4);
             if (!error.empty())
@@ -1878,11 +2001,29 @@ void inspect_weight_storage(std::string& error, const std::string& path, MemoryG
                 return;
             }
             if (spans)
-                (*spans)[node.name].push_back({ offset, elements, payload, tag });
+                (*spans)[owner ? *owner : node.name].push_back({ offset, elements, payload, tag });
             offset += payload;
         };
         const auto get
             = [&](int key, int64_t fallback = 0) { return static_cast<uint64_t>(node.integer(error, key, fallback)); };
+        if (node.type == "H3FFN")
+        {
+            const auto down = graph.ffn_down_layers.find(node.name);
+            if (down == graph.ffn_down_layers.end())
+            {
+                error = "missing FFN source projection at " + node.name;
+                return;
+            }
+            const uint64_t base = multiply(error, get(0), get(1));
+            consume(multiply(error, 2, base), true);
+            graph.loading_source_mapping[node.name] = source_mapping;
+            source_mapping = 0;
+            consume(base, true, &down->second);
+            graph.loading_source_mapping[down->second] = source_mapping;
+            if (!error.empty())
+                return;
+            continue;
+        }
         if (node.type == "Gemm")
         {
             if (get(4))
@@ -1971,9 +2112,19 @@ void inspect_weight_storage(std::string& error, const std::string& path, MemoryG
 }
 uint64_t AllocationLayout::allocation_bytes(std::string& error, uint64_t size, bool staging) const
 {
-    if (memory_requirement)
-        return memory_requirement(error, size, staging);
-    return aligned_memory_bytes(error, size, memory_requirement_alignment);
+    if (max_buffer_size && size > max_buffer_size)
+    {
+        error = "planned buffer exceeds device maxBufferSize";
+        return {};
+    }
+    const uint64_t bytes = memory_requirement ? memory_requirement(error, size, staging)
+                                             : aligned_memory_bytes(error, size, memory_requirement_alignment);
+    if (max_memory_allocation && bytes > max_memory_allocation)
+    {
+        error = "planned allocation exceeds device maxMemoryAllocationSize";
+        return {};
+    }
+    return bytes;
 }
 AllocationPool::AllocationPool(std::string& error, uint64_t block_size, const AllocationLayout& layout)
     : layout_(layout)
@@ -2060,10 +2211,10 @@ uint64_t AllocationPool::peak_live_bytes() const
 {
     return peak_live_;
 }
-GraphMemoryUsage plan_graph_memory(
-    std::string& error, const MemoryGraph& graph, const GraphMemoryRequest& request, const AllocationLayout& layout)
+GraphMemoryUsage plan_graph_memory(std::string& error, const MemoryGraph& graph, const GraphMemoryRequest& request,
+    const AllocationLayout& layout, const WeightPlacements* placements)
 {
-    return GraphReplay(error, graph, request, layout).run(error);
+    return GraphReplay(error, graph, request, layout, placements).run(error);
 }
 std::vector<WeightAllocation> model_weight_allocations(
     std::string& error, const MemoryGraph& graph, const AllocationLayout& layout)
@@ -2078,7 +2229,55 @@ std::vector<WeightAllocation> model_weight_allocations(
             value.source_mapping_scratch = source_mapping->second;
         const auto get = [&](int key, int64_t fallback = 0) { return node.integer(error, key, fallback); };
         const uint64_t scalar = layout.bf16 && !(get(31) & 4) ? 2 : 4;
-        if (node.type == "Gemm")
+        if (node.type == "H3FFN")
+        {
+            const uint64_t d = get(0), f = get(1);
+            value.prepared_bf16 = true;
+            uint64_t raw = 0;
+            std::vector<uint64_t> repack_source;
+            const auto tensor = [&](uint64_t elements, uint64_t packed_elements, uint64_t source, bool repack)
+            {
+                const uint64_t wide = multiply(error, elements, 4), bytes = multiply(error, packed_elements, 2);
+                // ModelBinFromDataReader uses a uint16 array of payload-byte length
+                // while expanding a tagged 16-bit tensor into an FP32 Mat.
+                const uint64_t compact = multiply(error, elements, 2);
+                const uint64_t temporary = std::max(multiply(error, source, 2), compact);
+                value.host_loading_scratch = std::max(value.host_loading_scratch, add(error, raw, add(error, wide, temporary)));
+                raw = add(error, raw, compact);
+                repack_source.push_back(repack ? compact : 0);
+                value.tensors.push_back(bytes);
+            };
+            value.source_mapping_scratch = 0;
+            const auto down = graph.ffn_down_layers.find(node.name);
+            for (int i = 0; i < 2; i++)
+            {
+                const auto mapping = graph.loading_source_mapping.find(
+                    i && down != graph.ffn_down_layers.end() ? down->second : node.name);
+                const uint64_t source = mapping == graph.loading_source_mapping.end() ? 0 : mapping->second;
+                const uint64_t k = i ? f : d, n = i ? d : 2 * f, rank = get(3 + i);
+                const auto packed = ffn_weight_elements(error, layout, get(2, 1024), k, i ? d : f, i == 0, rank);
+                tensor(multiply(error, n, k), packed[0], source, true);
+                if (rank)
+                {
+                    const uint64_t low = multiply(error, rank, k), high = multiply(error, n, rank);
+                    tensor(low, packed[1], aligned_memory_bytes(error, multiply(error, low, 2), 4), true);
+                    tensor(high, packed[2], aligned_memory_bytes(error, multiply(error, high, 2), 4), rank % 4 != 0);
+                }
+            }
+            // create_pipeline repacks one BF16 matrix at a time. At that point
+            // the other base and adapter matrices are all present in host memory.
+            for (size_t i = 0; i < value.tensors.size(); i++)
+            {
+                if (repack_source[i])
+                {
+                    value.host_loading_scratch = std::max(value.host_loading_scratch, add(error, raw, value.tensors[i]));
+                    raw = add(error, raw - repack_source[i], value.tensors[i]);
+                }
+            }
+            if (!error.empty())
+                return {};
+        }
+        else if (node.type == "Gemm")
         {
             const uint64_t m = static_cast<uint64_t>(get(7)), n = static_cast<uint64_t>(get(8)),
                            k = static_cast<uint64_t>(get(9));
@@ -2501,7 +2700,10 @@ WeightMemoryUsage plan_weight_memory(std::string& error, const std::vector<Weigh
         if (!error.empty())
             return {};
 
-        uint64_t group_cpu_cast = 0;
+        uint64_t group_cpu_cast = 0, remaining = 0;
+        if (group.prepared_bf16)
+            for (uint64_t bytes : group.tensors)
+                remaining = add(error, remaining, bytes);
         for (uint64_t bytes : group.tensors)
         {
             if (!storage_buffer_fits(error, layout, bytes, group.node + " weight"))
@@ -2549,18 +2751,24 @@ WeightMemoryUsage plan_weight_memory(std::string& error, const std::vector<Weigh
             else
                 result.disk_payload = add(error, result.disk_payload, bytes);
             placements.push_back(location);
+            if (group.prepared_bf16)
+            {
+                // upload_model transfers prepared BF16 and releases each host matrix.
+                result.loading_host_peak = std::max(result.loading_host_peak,
+                    add(error, host.allocated(), add(error, remaining, upload_memory)));
+                remaining -= bytes;
+            }
             group_cpu_cast = std::max(group_cpu_cast, bytes);
         }
-        // Packing is FP32, followed by a storage cast and the outstanding upload
-        // batch. Large native matrices dominate the tiny affine/bias tensors.
-        const uint64_t packed_fp32 = layout.bf16 ? multiply(error, group_cpu_cast, 2) : group_cpu_cast;
-        if (!error.empty())
-            return {};
-
-        result.loading_host_peak = std::max(result.loading_host_peak,
-            add(error, host.allocated(),
-                add(error, group.source_mapping_scratch,
-                    add(error, packed_fp32, add(error, layout.bf16 ? group_cpu_cast : 0, upload_memory)))));
+        if (!group.prepared_bf16)
+        {
+            // Native packing is FP32, followed by a storage cast and the outstanding upload batch.
+            const uint64_t packed_fp32 = layout.bf16 ? multiply(error, group_cpu_cast, 2) : group_cpu_cast;
+            result.loading_host_peak = std::max(result.loading_host_peak,
+                add(error, host.allocated(),
+                    add(error, group.source_mapping_scratch,
+                        add(error, packed_fp32, add(error, layout.bf16 ? group_cpu_cast : 0, upload_memory)))));
+        }
         if (!error.empty())
             return {};
 
@@ -2606,11 +2814,12 @@ WeightMemoryUsage plan_weight_memory(std::string& error, const std::vector<Weigh
         states.emplace("", StreamState {});
         for (const auto& name : call.execution_order)
         {
-            auto found = by_name.find(name);
+            const auto origin = call.weight_sources.find(name);
+            auto found = by_name.find(origin == call.weight_sources.end() ? name : origin->second);
             if (found == by_name.end())
                 continue;
             const auto& group = *found->second;
-            const auto& placements = checked_at(error, result.placements, name);
+            const auto& placements = checked_at(error, result.placements, group.node);
             if (!error.empty())
                 return {};
 
@@ -2632,6 +2841,7 @@ WeightMemoryUsage plan_weight_memory(std::string& error, const std::vector<Weigh
                 if (!error.empty())
                     return {};
 
+                result.uploaded_bytes = add(error, result.uploaded_bytes, multiply(error, bytes, call.executions));
                 // A disk-backed tensor's source pages coexist with its upload
                 // staging during resolve_weights(). Resident host tensors are
                 // already included in the host weight cache.

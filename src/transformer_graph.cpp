@@ -211,9 +211,51 @@ size_t tiled_region_length(const std::vector<MemoryNode>& nodes, size_t i)
         return 0;
     return 5;
 }
+
+bool ffn_projection(const MemoryNode& node, int n, int k)
+{
+    // Match the constant transposed B and the bias-free, auto-packed BF16 output.
+    if (!node.quoted_parameters.empty())
+        return false;
+    const std::map<int, std::string> weights {
+        { 3, "1" }, { 5, "1" }, { 6, "1" }, { 8, std::to_string(n) }, { 9, std::to_string(k) }, { 10, "-1" }
+    };
+    for (const auto& [key, value] : weights)
+    {
+        auto it = node.parameters.find(key);
+        if (it == node.parameters.end() || it->second != value)
+            return false;
+    }
+    for (const auto& [key, value] : node.parameters)
+    {
+        if (weights.count(key))
+            continue;
+        if (key == 0 || key == 1)
+        {
+            if (value == "1" || value == "1.0")
+                continue;
+        }
+        else if ((key == 2 || key == 4 || key == 7 || (key >= 11 && key <= 14) || key == 18 || key == 31)
+            && value == "0")
+            continue;
+        return false;
+    }
+    return true;
 }
 
-void prepare_transformer_graph(std::string& error, MemoryGraph& graph, bool rough)
+bool fusable_ffn(const std::vector<MemoryNode>& nodes, size_t i)
+{
+    const auto& slice = nodes[i + 1];
+    return ffn_projection(nodes[i], 2 * kDiTFfnWidth, kDiTWidth)
+        && slice.quoted_parameters.empty() && nodes[i + 3].quoted_parameters.empty()
+        && slice.parameters == std::map<int, std::string> { { -23300, "2,-233,-233" }, { 1, "1" } }
+        && nodes[i + 2].parameters.empty()
+        && nodes[i + 3].parameters == std::map<int, std::string> { { 0, "2" } }
+        && ffn_projection(nodes[i + 4], kDiTWidth, kDiTFfnWidth);
+}
+}
+
+void prepare_transformer_graph(std::string& error, MemoryGraph& graph, bool rough, int ffn_rows, int keep_weights)
 {
     if (rough)
     {
@@ -225,13 +267,33 @@ void prepare_transformer_graph(std::string& error, MemoryGraph& graph, bool roug
     std::vector<MemoryNode> source;
     source.swap(graph.nodes);
     graph.producers.clear();
+    std::map<std::string, size_t> consumers;
+    for (const auto& node : source)
+        for (const auto& input : node.inputs)
+            consumers[input]++;
     for (size_t i = 0; i < source.size();)
     {
         auto& node = source[i];
         if (node.type == "SDPA" && node.inputs.size() == 3 && node.outputs.size() == 1 && !parameter_enabled(node, 5)
             && !parameter_enabled(node, 7) && !parameter_enabled(node, 18))
             node.type = "H3AttentionTiles";
-        const size_t n = tiled_region_length(source, i);
+        size_t n = tiled_region_length(source, i);
+        // The tile exposes only the last layer's outputs. Keep the original graph
+        // if any intermediate result is also consumed outside the region.
+        for (size_t j = 0; j + 1 < n; j++)
+            for (const auto& output : source[i + j].outputs)
+                if (consumers[output] != 1)
+                    n = 0;
+        if (n == 5 && ffn_rows > 0 && fusable_ffn(source, i))
+        {
+            const auto& down = source[i + 4];
+            graph.ffn_down_layers.emplace(node.name, down.name);
+            append_node(graph, { "H3FFN", node.name, node.inputs, down.outputs,
+                { { 0, std::to_string(kDiTWidth) }, { 1, std::to_string(kDiTFfnWidth) },
+                    { 2, std::to_string(ffn_rows) }, { 7, std::to_string(keep_weights) } }, {} });
+            i += n;
+            continue;
+        }
         if (!n)
         {
             append_node(graph, std::move(source[i++]));

@@ -9,6 +9,7 @@ constexpr uint64_t kMiB = 1024 * 1024;
 constexpr float kConditionTime = 0.999f;
 constexpr int kDiTBlocks = 50;
 constexpr int kDiTWidth = 5376;
+constexpr int kDiTFfnWidth = 14336;
 constexpr int kDiTHeads = 56;
 constexpr int kDiTHeadWidth = 128;
 constexpr int kVideoLatentChannels = 24;

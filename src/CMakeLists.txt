@@ -14,6 +14,7 @@ add_executable(h3-ncnn-vulkan
     main.cpp
     models.cpp
     snake.cpp
+    h3ffn.cpp
     lora.cpp
     safetensors.cpp
     memory_budget.cpp
@@ -42,6 +43,14 @@ add_executable(h3-ncnn-vulkan
     audio_vae.cpp
     reference_input.cpp
     pipeline.cpp)
+# Embed the GLSL sources so installed binaries can compile for the selected device.
+foreach(shader h3ffn h3ffn_sg h3ffn_cm)
+    set(source "${CMAKE_CURRENT_SOURCE_DIR}/shader/${shader}.comp")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${source}")
+    file(READ "${source}" ${shader})
+endforeach()
+configure_file(shader/h3ffn_shaders.h.in h3ffn_shaders.h @ONLY)
+target_include_directories(h3-ncnn-vulkan PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
 target_compile_features(h3-ncnn-vulkan PRIVATE cxx_std_17)
 option(NCNN_DISABLE_RTTI "Build without C++ RTTI" ON)
 option(NCNN_DISABLE_EXCEPTION "Build without C++ exceptions" ON)

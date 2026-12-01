@@ -1,0 +1,264 @@
+// SPDX-License-Identifier: Apache-2.0
+#version 450
+
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+layout(binding = 0) readonly buffer Input { sfpvec4 x[]; };
+layout(binding = 1) readonly buffer Weight { sfpvec4 weight[]; };
+layout(binding = 2) writeonly buffer Output { sfpvec4 y[]; };
+
+layout(push_constant) uniform parameter
+{
+    int k;
+    int n;
+    int rows;
+    int first_in;
+    int first_out;
+    int in_pack;
+    int out_pack;
+#if H3FFN_LORA
+    int rank;
+    float scale;
+#endif
+} p;
+#if H3FFN_LORA
+layout(binding = 3) readonly buffer LowRank { sfpvec4 rank_data[]; };
+layout(binding = 4) readonly buffer Adapter { sfpvec4 adapter_data[]; };
+
+afp h3ffn_lora(afp base, int row, int col)
+{
+    const int stride = (p.rank + 3) / 4;
+    afp delta = 0.f;
+    for (int i = 0; i < p.rank / 4; i++)
+    {
+        afpvec4 a = buffer_ld4(rank_data, row * stride + i);
+        afpvec4 b = buffer_ld4(adapter_data, col * stride + i);
+        for (int j = 0; j < 4; j++)
+            delta += a[j] * b[j];
+    }
+    if (p.rank % 4 != 0)
+    {
+        afpvec4 a = buffer_ld4(rank_data, row * stride + stride - 1);
+        afpvec4 b = buffer_ld4(adapter_data, col * stride + stride - 1);
+        for (int j = 0; j < p.rank % 4; j++)
+            delta += a[j] * b[j];
+    }
+    return base + delta * p.scale;
+}
+#endif
+
+// Each column is one K coordinate and contains four consecutive tokens.
+afpmat4 load_input(int row, int k)
+{
+    afpmat4 a = afpmat4(0.f);
+    if (row >= p.rows)
+        return a;
+
+    if (p.in_pack == 4)
+    {
+        int index = ((p.first_in + row) / 4) * p.k + k;
+        for (int i = 0; i < 4; i++)
+            a[i] = buffer_ld4(x, index + i);
+        return a;
+    }
+
+    for (int i = 0; i < 4; i++)
+    {
+        if (row + i < p.rows)
+            a[i] = buffer_ld4(x, ((p.first_in + row + i) * (p.k / 4)) + k / 4);
+    }
+    return transpose(a);
+}
+
+// The host stores the four adjacent output channels for each K coordinate
+// together. A second bank follows the first when the two projections are paired.
+int weight_index(int col, int k)
+{
+    return (col / 4) * p.k + k;
+}
+
+afpmat4 load_weight(int col, int k, int bank)
+{
+    afpmat4 b;
+    int index = weight_index(bank * p.n + col, k);
+    for (int i = 0; i < 4; i++)
+        b[i] = buffer_ld4(weight, index + i);
+    return b;
+}
+
+#if H3FFN_LORA
+afpvec4 apply_lora(afpvec4 value, int row, int col)
+{
+    for (int i = 0; i < 4; i++)
+        value[i] = h3ffn_lora(value[i], row, col + i);
+    return value;
+}
+#endif
+
+void store_output(int row, int col, int stride, afpmat4 values)
+{
+    if (row >= p.rows || col >= stride)
+        return;
+
+    if (p.out_pack == 4)
+    {
+        values = transpose(values);
+        int index = (p.first_out + row) / 4 * stride + col;
+        for (int i = 0; i < 4; i++)
+        {
+            buffer_st4(y, index + i, values[i]);
+        }
+        return;
+    }
+
+    for (int i = 0; i < 4; i++)
+    {
+        if (row + i < p.rows)
+        {
+            buffer_st4(y, (p.first_out + row + i) * (stride / 4) + col / 4, values[i]);
+        }
+    }
+}
+
+void project_direct(int row, int col, inout afpmat4 up, inout afpmat4 gate)
+{
+    for (int k = 0; k < p.k; k += 4)
+    {
+        afpmat4 a = load_input(row, k);
+        afpmat4 b = load_weight(col, k, 0);
+#if H3FFN_GATE
+        afpmat4 g = load_weight(col, k, 1);
+#endif
+        for (int j = 0; j < 4; j++)
+        {
+            for (int i = 0; i < 4; i++)
+            {
+                up[i] += a[j][i] * b[j];
+#if H3FFN_GATE
+                gate[i] += a[j][i] * g[j];
+#endif
+            }
+        }
+    }
+}
+
+void finish_tile(int row, int col, afpmat4 up, afpmat4 gate)
+{
+    if (row >= p.rows || col >= p.n)
+        return;
+#if H3FFN_LORA
+    for (int i = 0; i < 4 && row + i < p.rows; i++)
+    {
+        up[i] = apply_lora(up[i], row + i, col);
+#if H3FFN_GATE
+        gate[i] = apply_lora(gate[i], row + i, p.n + col);
+#endif
+    }
+#endif
+#if H3FFN_GATE
+    for (int i = 0; i < 4; i++)
+        up[i] *= gate[i] / (afpvec4(1.f) + exp(-gate[i]));
+#endif
+    store_output(row, col, p.n, up);
+}
+
+afpvec4 shuffle_value(lfpvec4 value, int lane)
+{
+#if NCNN_bf16_packed
+    // Broadcast the two packed words before widening the four elements.
+    lfpvec4 v = subgroupShuffle(value, lane);
+    return lfp2afpvec4(v);
+#else
+    return subgroupShuffle(lfp2afpvec4(value), lane);
+#endif
+}
+
+void main()
+{
+#if H3FFN_FULL_SUBGROUP
+    const int lane = int(gl_SubgroupInvocationID);
+#else
+    const bool full = gl_NumSubgroups == 1u && gl_SubgroupSize == uint(H3FFN_SUBGROUP_SIZE);
+    const int lane = int(full ? gl_SubgroupInvocationID : gl_LocalInvocationIndex);
+#endif
+    const int groups_n = H3FFN_SUBGROUP_SIZE / 8;
+    int row_group = lane / groups_n;
+    int col_group = lane % groups_n;
+    int row = (int(gl_WorkGroupID.y) * 8 + row_group) * 4;
+    int col = (int(gl_WorkGroupID.x) * groups_n + col_group) * 4;
+
+    afpmat4 up = afpmat4(0.f);
+    afpmat4 gate = afpmat4(0.f);
+#if !H3FFN_FULL_SUBGROUP
+    if (!full)
+    {
+        // Older SPIR-V can launch a workgroup in partial subgroups.
+        if (row < p.rows && col < p.n)
+            project_direct(row, col, up, gate);
+        finish_tile(row, col, up, gate);
+        return;
+    }
+#endif
+    for (int kb = 0; kb < p.k; kb += groups_n * 4)
+    {
+        int k = kb + col_group * 4;
+        lfpvec4 a[4];
+        lfpvec4 b[4];
+#if H3FFN_GATE
+        lfpvec4 g[4];
+#endif
+        if (k < p.k && row < p.rows && p.in_pack == 4)
+        {
+            int index = ((p.first_in + row) / 4) * p.k + k;
+            for (int j = 0; j < 4; j++)
+                a[j] = buffer_sm4(x, index + j);
+        }
+        else
+        {
+            afpmat4 input_value = afpmat4(0.f);
+            if (k < p.k)
+                input_value = load_input(row, k);
+            for (int j = 0; j < 4; j++)
+                a[j] = afp2lfpvec4(input_value[j]);
+        }
+        int load_col = (int(gl_WorkGroupID.x) * groups_n + row_group % groups_n) * 4;
+        for (int j = 0; j < 4; j++)
+        {
+            if (k < p.k && load_col < p.n)
+            {
+                b[j] = buffer_sm4(weight, weight_index(load_col, k) + j);
+#if H3FFN_GATE
+                g[j] = buffer_sm4(weight, weight_index(p.n + load_col, k) + j);
+#endif
+            }
+            else
+            {
+                b[j] = afp2lfpvec4(afpvec4(0.f));
+#if H3FFN_GATE
+                g[j] = afp2lfpvec4(afpvec4(0.f));
+#endif
+            }
+        }
+        for (int kk = 0; kk < groups_n; kk++)
+        {
+            for (int j = 0; j < 4; j++)
+            {
+                afpvec4 aa = shuffle_value(a[j], row_group * groups_n + kk);
+                afpvec4 bb = shuffle_value(b[j], col_group * groups_n + kk);
+#if H3FFN_GATE
+                afpvec4 gg = shuffle_value(g[j], col_group * groups_n + kk);
+#endif
+                for (int i = 0; i < 4; i++)
+                {
+                    up[i] += aa[i] * bb;
+#if H3FFN_GATE
+                    gate[i] += aa[i] * gg;
+#endif
+                }
+            }
+        }
+    }
+
+    finish_tile(row, col, up, gate);
+}

@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "memory_budget.h"
+#include "h3ffn.h"
 #include <algorithm>
 #include <gpu.h>
 #include <map>
 #include <numeric>
+#include <option.h>
 
 namespace h3
 {
@@ -58,6 +60,8 @@ AllocationLayout query_allocation_layout(const ncnn::VulkanDevice* device, bool 
     VkPhysicalDeviceProperties properties;
     ncnn::vkGetPhysicalDeviceProperties(info.physical_device(), &properties);
     result.max_storage_buffer_range = properties.limits.maxStorageBufferRange;
+    result.max_buffer_size = info.max_buffer_size();
+    result.max_memory_allocation = info.max_memory_allocation_size();
     result.discrete = info.type() == 0;
     result.buffer_alignment = info.buffer_offset_alignment();
     if (info.type() == 1)
@@ -75,6 +79,20 @@ AllocationLayout query_allocation_layout(const ncnn::VulkanDevice* device, bool 
     result.subgroup_reductions = info.subgroup_size() >= 4 && info.subgroup_size() <= 128
         && (info.support_subgroup_ops() & reduction) == reduction;
     const bool cooperative = bf16 && info.support_bf16_cooperative_matrix() && info.vendor_id() != 0x5143;
+    if (cooperative && info.support_bf16_storage() && info.support_cooperative_matrix())
+    {
+        ncnn::Option opt;
+        opt.use_vulkan_compute = true;
+        opt.use_bf16_packed = info.support_bf16_packed();
+        opt.use_bf16_storage = true;
+        opt.use_fp16_packed = false;
+        opt.use_fp16_storage = false;
+        opt.use_fp16_arithmetic = false;
+        result.ffn_weight_columns = [device, opt](int rows, int k, int n, bool gate, bool live)
+        {
+            return ffn_weight_columns(device, opt, rows, k, n, gate, live);
+        };
+    }
     result.flash_output_limit = flash_attention_output_limit(device, bf16);
     result.gemm_weight_shape
         = [device, cooperative](std::string& resource_error, uint64_t raw_m, uint64_t raw_n, uint64_t raw_k)

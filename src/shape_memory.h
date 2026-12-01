@@ -34,6 +34,8 @@ struct MemoryGraph
     std::vector<MemoryNode> nodes;
     std::map<std::string, size_t> producers;
     std::map<std::string, uint64_t> loading_source_mapping;
+    // A fused FFN keeps the up layer name. LoRA targets both original projections.
+    std::map<std::string, std::string> ffn_down_layers;
 };
 std::shared_ptr<const MemoryGraph> read_memory_graph(std::string& error, const std::string& path);
 std::shared_ptr<const MemoryGraph> parse_memory_graph(std::string& error, const std::string& text);
@@ -46,6 +48,7 @@ struct WeightSpan
 };
 using WeightSpans = std::map<std::string, std::vector<WeightSpan>>;
 void inspect_weight_storage(std::string& error, const std::string& path, MemoryGraph& graph, WeightSpans* spans = nullptr);
+using WeightPlacements = std::map<std::string, std::vector<int>>;
 struct AllocationLayout
 {
     bool gpu = false;
@@ -61,12 +64,15 @@ struct AllocationLayout
     std::function<std::array<uint64_t, 3>(std::string&, uint64_t, uint64_t, uint64_t)> cpu_gemm_tile_shape;
     std::function<std::array<uint64_t, 3>(std::string&, uint64_t, uint64_t, uint64_t, bool)> cpu_convolution_tile_shape;
     uint64_t max_storage_buffer_range = 0;
+    uint64_t max_buffer_size = 0;
+    uint64_t max_memory_allocation = 0;
     uint64_t buffer_alignment = 16;
     uint64_t memory_map_alignment = 16;
     uint64_t memory_requirement_alignment = 16;
     bool winograd23 = true;
     bool winograd43 = true;
     std::function<std::array<uint64_t, 3>(std::string&, uint64_t, uint64_t, uint64_t)> gemm_weight_shape;
+    std::function<int(int, int, int, bool, bool)> ffn_weight_columns;
     // Queries VkMemoryRequirements without allocating/binding device memory.
     // The bool distinguishes transfer-only staging from storage buffers.
     std::function<uint64_t(std::string&, uint64_t, bool)> memory_requirement;
@@ -115,6 +121,8 @@ struct GraphMemoryRequest
     std::vector<std::string> outputs;
     bool raw_outputs = false;
     bool preserve_host_inputs = true;
+    // Calls with the same liveness can recur at multiple DiT steps.
+    int executions = 1;
     // The tiled VAE host executor calls each node separately on the GPU. Its
     // outer host graph keeps full images and never overwrites an input in place.
     bool external_operators = false;
@@ -130,20 +138,24 @@ struct GraphMemoryUsage
     uint64_t max_weight_group = 0;
     std::string peak_node;
     size_t visited_nodes = 0;
+    int executions = 1;
     std::map<std::string, MemoryShape> output_shapes;
     std::vector<std::string> execution_order;
+    std::map<std::string, std::string> weight_sources;
     std::map<std::string, std::vector<size_t>> weight_tensor_selection;
+    uint64_t ffn_tiles = 0;
     std::map<std::string, std::vector<size_t>> weight_early_tensors;
     std::map<std::string, uint64_t> host_node_peaks;
 };
-GraphMemoryUsage plan_graph_memory(
-    std::string& error, const MemoryGraph& graph, const GraphMemoryRequest& request, const AllocationLayout& layout);
+GraphMemoryUsage plan_graph_memory(std::string& error, const MemoryGraph& graph, const GraphMemoryRequest& request,
+    const AllocationLayout& layout, const WeightPlacements* placements = nullptr);
 struct WeightAllocation
 {
     std::string node;
     std::vector<uint64_t> tensors;
     uint64_t host_loading_scratch = 0;
     uint64_t source_mapping_scratch = 0;
+    bool prepared_bf16 = false;
 };
 // The actual packed/uploaded tensors, including both enabled Winograd transforms.
 std::vector<WeightAllocation> model_weight_allocations(
@@ -160,7 +172,8 @@ struct WeightMemoryUsage
     uint64_t streaming_device_pool = 0;
     uint64_t streaming_host_staging = 0;
     uint64_t streaming_host_source = 0;
-    std::map<std::string, std::vector<int>> placements;
+    uint64_t uploaded_bytes = 0;
+    WeightPlacements placements;
 };
 WeightMemoryUsage plan_weight_memory(std::string& error, const std::vector<WeightAllocation>& weights,
     const std::vector<GraphMemoryUsage>& calls, const AllocationLayout& layout, uint64_t device_limit,

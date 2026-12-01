@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "transformer_tiles.h"
 #include "attention_tiles.h"
+#include "h3ffn.h"
 
 #include <blob.h>
 #include <command.h>
@@ -126,7 +127,7 @@ ncnn::Layer* create_tiles(void* net)
 
 bool register_transformer_tiles(ncnn::Net& net)
 {
-    return register_attention_tiles(net)
+    return register_h3ffn(net) && register_attention_tiles(net)
         && net.register_custom_layer("H3TransformerTiles", create_tiles, nullptr, &net) == 0;
 }
 }

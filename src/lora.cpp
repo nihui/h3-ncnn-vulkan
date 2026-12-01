@@ -196,7 +196,7 @@ public:
 
     bool complete() const
     {
-        return patch_ == patches_.end() && next_live_ == live_.end();
+        return patch_ == patches_.end() && next_live_ == live_.end() && base_.peek() == std::ifstream::traits_type::eof();
     }
 
 private:
@@ -772,6 +772,29 @@ void Lora::add_live_graph(std::string& error, Component component, MemoryGraph& 
     nodes.reserve(graph.nodes.size() + targets.size() * 5);
     for (auto& node : graph.nodes)
     {
+        if (node.type == "H3FFN")
+        {
+            const auto down = graph.ffn_down_layers.find(node.name);
+            if (down == graph.ffn_down_layers.end())
+            {
+                error = "missing FFN down projection for " + node.name;
+                return;
+            }
+            for (int i = 0; i < 2; i++)
+            {
+                const auto it = targets.find(i ? down->second : node.name);
+                if (it == targets.end())
+                    continue;
+                const auto& patch = *it->second;
+                node.parameters[3 + i] = std::to_string(patch.down->shape[0]);
+                std::ostringstream strength;
+                strength << std::setprecision(std::numeric_limits<float>::max_digits10) << patch.scale;
+                node.parameters[5 + i] = strength.str();
+                targets.erase(it);
+            }
+            nodes.push_back(std::move(node));
+            continue;
+        }
         const auto target = targets.find(node.name);
         if (target == targets.end())
         {

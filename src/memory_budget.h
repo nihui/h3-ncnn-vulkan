@@ -44,6 +44,8 @@ struct StageMemory
     uint64_t disk_weights = 0;
     uint64_t load_ram = 0;
     uint64_t forward_ram = 0;
+    int ffn_rows = 1024;
+    int ffn_keep_weights = 3;
     bool paged = false;
 };
 
