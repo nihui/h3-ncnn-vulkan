@@ -200,21 +200,21 @@ std::array<uint64_t, 3> ffn_weight_elements(std::string& error, const Allocation
 {
     const uint64_t stride = aligned_memory_bytes(error, rank, 4);
     const uint64_t banks = gate ? 2 : 1;
-    const auto columns = [&](uint64_t width, bool paired, bool live)
+    const auto columns = [&](uint64_t width, bool paired)
     {
         if (!layout.ffn_weight_columns)
             return width;
         if (rows > 0 && k <= INT32_MAX && width <= INT32_MAX)
         {
-            const int padded = layout.ffn_weight_columns(rows, int(k), int(width), paired, live);
+            const int padded = layout.ffn_weight_columns(rows, int(k), int(width), paired);
             if (padded > 0 && uint64_t(padded) >= width)
                 return uint64_t(padded);
         }
         error = "invalid FFN weight dimensions";
         return uint64_t(0);
     };
-    return { multiply(error, multiply(error, banks, columns(n, gate, rank != 0)), k),
-        rank ? multiply(error, columns(stride, false, false), k) : 0, multiply(error, multiply(error, banks, n), stride) };
+    return { multiply(error, multiply(error, banks, columns(n, gate)), k),
+        rank ? multiply(error, columns(stride, false), k) : 0, multiply(error, multiply(error, banks, n), stride) };
 }
 
 class GraphReplay

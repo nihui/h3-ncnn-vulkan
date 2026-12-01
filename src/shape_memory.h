@@ -72,7 +72,7 @@ struct AllocationLayout
     bool winograd23 = true;
     bool winograd43 = true;
     std::function<std::array<uint64_t, 3>(std::string&, uint64_t, uint64_t, uint64_t)> gemm_weight_shape;
-    std::function<int(int, int, int, bool, bool)> ffn_weight_columns;
+    std::function<int(int, int, int, bool)> ffn_weight_columns;
     // Queries VkMemoryRequirements without allocating/binding device memory.
     // The bool distinguishes transfer-only staging from storage buffers.
     std::function<uint64_t(std::string&, uint64_t, bool)> memory_requirement;

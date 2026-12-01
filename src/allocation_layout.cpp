@@ -88,9 +88,9 @@ AllocationLayout query_allocation_layout(const ncnn::VulkanDevice* device, bool 
         opt.use_fp16_packed = false;
         opt.use_fp16_storage = false;
         opt.use_fp16_arithmetic = false;
-        result.ffn_weight_columns = [device, opt](int rows, int k, int n, bool gate, bool live)
+        result.ffn_weight_columns = [device, opt](int rows, int k, int n, bool gate)
         {
-            return ffn_weight_columns(device, opt, rows, k, n, gate, live);
+            return ffn_weight_columns(device, opt, rows, k, n, gate);
         };
     }
     result.flash_output_limit = flash_attention_output_limit(device, bf16);

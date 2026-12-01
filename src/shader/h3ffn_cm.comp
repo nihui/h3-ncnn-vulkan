@@ -56,9 +56,9 @@ const uint BLOCK_Nd4 = Nd4 * UNROLL_SG_N * UNROLL_WG_N;
 const uint BLOCK_K = K * UNROLL_SG_K;
 
 shared uvec2 tmp_a[UNROLL_WG_M][UNROLL_SG_M * UNROLL_SG_K * M * Kd4];
-shared afp tmp_o[UNROLL_WG_M * UNROLL_WG_N][M * N];
-#if H3FFN_GATE && H3FFN_LORA
-shared afp tmp_g[UNROLL_WG_M * UNROLL_WG_N][M * N];
+shared afpvec4 tmp_o[UNROLL_WG_M * UNROLL_WG_N][M * Nd4];
+#if H3FFN_GATE
+shared afpvec4 tmp_g[UNROLL_WG_M * UNROLL_WG_N][M * Nd4];
 #endif
 
 #if H3FFN_LORA
@@ -237,25 +237,18 @@ void main()
     {
         [[unroll]] for (uint zm = 0; zm < UNROLL_SG_M; zm++)
         {
-#if H3FFN_GATE && !H3FFN_LORA
-            [[unroll]] for (int i = 0; i < sum_gate[zn][zm].length(); i++)
-            {
-                const afp g = sum_gate[zn][zm][i];
-                sum_up[zn][zm][i] *= g / (afp(1.f) + exp(-g));
-            }
-#endif
             if (p.out_elempack == 1)
             {
-                coopMatStore(sum_up[zn][zm], tmp_o[sgi], 0, N, gl_CooperativeMatrixLayoutRowMajor);
-#if H3FFN_GATE && H3FFN_LORA
-                coopMatStore(sum_gate[zn][zm], tmp_g[sgi], 0, N, gl_CooperativeMatrixLayoutRowMajor);
+                coopMatStore(sum_up[zn][zm], tmp_o[sgi], 0, Nd4, gl_CooperativeMatrixLayoutRowMajor);
+#if H3FFN_GATE
+                coopMatStore(sum_gate[zn][zm], tmp_g[sgi], 0, Nd4, gl_CooperativeMatrixLayoutRowMajor);
 #endif
             }
             else
             {
-                coopMatStore(sum_up[zn][zm], tmp_o[sgi], 0, M, gl_CooperativeMatrixLayoutColumnMajor);
-#if H3FFN_GATE && H3FFN_LORA
-                coopMatStore(sum_gate[zn][zm], tmp_g[sgi], 0, M, gl_CooperativeMatrixLayoutColumnMajor);
+                coopMatStore(sum_up[zn][zm], tmp_o[sgi], 0, Md4, gl_CooperativeMatrixLayoutColumnMajor);
+#if H3FFN_GATE
+                coopMatStore(sum_gate[zn][zm], tmp_g[sgi], 0, Md4, gl_CooperativeMatrixLayoutColumnMajor);
 #endif
             }
             subgroupBarrier();
@@ -268,11 +261,11 @@ void main()
                     continue;
                 const uint index = p.out_elempack == 1 ? ((uint(p.first_out) + row) * stride + col) / 4
                                                        : ((uint(p.first_out) + row) / 4) * stride + col;
-                afpvec4 u = afpvec4(tmp_o[sgi][i * 4], tmp_o[sgi][i * 4 + 1], tmp_o[sgi][i * 4 + 2], tmp_o[sgi][i * 4 + 3]);
-#if H3FFN_LORA
+                afpvec4 u = tmp_o[sgi][i];
 #if H3FFN_GATE
-                afpvec4 g = afpvec4(tmp_g[sgi][i * 4], tmp_g[sgi][i * 4 + 1], tmp_g[sgi][i * 4 + 2], tmp_g[sgi][i * 4 + 3]);
+                afpvec4 g = tmp_g[sgi][i];
 #endif
+#if H3FFN_LORA
                 [[unroll]] for (int j = 0; j < 4; j++)
                 {
                     const int r = int(row) + (p.out_elempack == 1 ? 0 : j);
@@ -282,9 +275,9 @@ void main()
                     g[j] = h3ffn_lora(g[j], r, p.GN + c);
 #endif
                 }
+#endif
 #if H3FFN_GATE
                 u *= g / (afpvec4(1.f) + exp(-g));
-#endif
 #endif
                 buffer_st4(top_blob_data, index, u);
             }

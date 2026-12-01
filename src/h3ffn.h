@@ -23,6 +23,6 @@ inline int ffn_tile_rows(int rows, int cap, uint64_t width, uint64_t max_range)
 }
 
 int ffn_weight_columns(const ncnn::VulkanDevice* device, const ncnn::Option& opt,
-    int rows, int k, int n, bool gate, bool live);
+    int rows, int k, int n, bool gate);
 bool register_h3ffn(ncnn::Net& net);
 }

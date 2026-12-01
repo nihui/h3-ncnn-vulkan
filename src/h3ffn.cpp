@@ -64,7 +64,7 @@ struct CooperativeTile
 };
 
 bool cooperative_tile(CooperativeTile& tile, const ncnn::VulkanDevice* device, const ncnn::Option& opt,
-    int rows, int k, int n, bool gate, bool live)
+    int rows, int k, int n, bool gate)
 {
     const auto& info = device->info;
     // Narrow LoRA projections use the existing scalar or subgroup kernel.
@@ -91,7 +91,7 @@ bool cooperative_tile(CooperativeTile& tile, const ncnn::VulkanDevice* device, c
     if (a_fragment > limits.maxComputeSharedMemorySize / (tile.sg_m * tile.wg_m * tile.sg_k))
         return false;
     const uint64_t a_bytes = a_fragment * tile.sg_m * tile.wg_m * tile.sg_k;
-    const uint64_t out_bytes = uint64_t(tile.m) * tile.n * groups * 4 * (gate && live ? 2 : 1);
+    const uint64_t out_bytes = uint64_t(tile.m) * tile.n * groups * 4 * (gate ? 2 : 1);
     const int columns = packed_columns(n, tile.n * tile.sg_n * tile.wg_n);
     const uint64_t elements = uint64_t(k) * columns * (gate ? 2 : 1);
     return out_bytes <= limits.maxComputeSharedMemorySize - a_bytes
@@ -143,7 +143,7 @@ bool create_projection(Projection& projection, const ncnn::VulkanDevice* device,
         return true;
     };
     CooperativeTile tile;
-    if (cooperative_tile(tile, device, opt, rows, k, n, gate, live))
+    if (cooperative_tile(tile, device, opt, rows, k, n, gate))
     {
         std::vector<ncnn::vk_specialization_type> specs(9);
         specs[0].u32 = tile.m;
@@ -565,10 +565,10 @@ ncnn::Layer* create_ffn(void*)
 }
 
 int ffn_weight_columns(const ncnn::VulkanDevice* device, const ncnn::Option& opt,
-    int rows, int k, int n, bool gate, bool live)
+    int rows, int k, int n, bool gate)
 {
     CooperativeTile tile;
-    return cooperative_tile(tile, device, opt, rows, k, n, gate, live)
+    return cooperative_tile(tile, device, opt, rows, k, n, gate)
         ? packed_columns(n, tile.n * tile.sg_n * tile.wg_n) : n;
 }
 
