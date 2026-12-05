@@ -3,6 +3,7 @@
 #include "filesystem_utils.h"
 #include "h3_config.h"
 #include <algorithm>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <gpu.h>
@@ -226,6 +227,22 @@ bool check_ram_headroom(std::string& error, uint64_t budget, uint64_t bytes, con
     error = std::string(stage) + " exceeds the RAM budget; reduce reference size or increase --ram-budget";
     return false;
 }
+
+void query_weight_disk(MemorySnapshot& memory)
+{
+    std::error_code ec;
+    const char* directory = std::getenv("H3_WEIGHT_TMPDIR");
+    const auto path = directory ? std::filesystem::path(directory) : std::filesystem::temp_directory_path(ec);
+    memory.disk_directory = path.string();
+    memory.disk_available = 0;
+    if (!ec && std::filesystem::is_directory(path, ec))
+    {
+        const auto space = std::filesystem::space(path, ec);
+        if (!ec)
+            memory.disk_available = space.available;
+    }
+}
+
 MemorySnapshot query_memory(std::string& error, const ncnn::VulkanDevice* device)
 {
     MemorySnapshot result;

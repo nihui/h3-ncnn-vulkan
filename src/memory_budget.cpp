@@ -9,7 +9,6 @@
 
 #include <algorithm>
 #include <cstdio>
-#include <filesystem>
 #include <gpu.h>
 #include <numeric>
 #include <set>
@@ -202,7 +201,16 @@ bool fits(const StageMemory& stage, uint64_t ram_budget, uint64_t vram_budget, c
 {
     return (available.shared_heap ? stage.shared_ram : stage.ram) <= ram_budget && stage.vram <= vram_budget
         && (!stage.paged || (stage.vram_weight_limit <= SIZE_MAX && stage.host_weight_limit <= SIZE_MAX))
-        && stage.host_visible <= available.host_visible_available && stage.disk_weights <= available.disk_available;
+        && stage.host_visible <= available.host_visible_available;
+}
+
+std::string weight_disk_shortfall(Component component, uint64_t required, const MemorySnapshot& available)
+{
+    const auto directory = available.disk_directory.empty() ? "the system temporary directory" : "'" + available.disk_directory + "'";
+    return std::string(component_name(component)) + " needs " + std::to_string(mib(required))
+        + " MiB of temporary disk space for paged weights, but only " + std::to_string(available.disk_available / kMiB)
+        + " MiB is available in " + directory + " (short by " + std::to_string(mib(required - available.disk_available))
+        + " MiB). Set H3_WEIGHT_TMPDIR to a disk-backed directory with sufficient free space";
 }
 }
 
@@ -252,7 +260,7 @@ static MemoryPlan::Stage place_stage(std::string& error, Component component, St
     const auto& layout = input.layout;
     const auto& requests = input.requests;
     const auto* lora = input.lora;
-    uint64_t best_upload = UINT64_MAX, best_tiles = UINT64_MAX;
+    uint64_t best_shortfall = UINT64_MAX, best_upload = UINT64_MAX, best_tiles = UINT64_MAX;
     const auto consider = [&](int cap, int keep)
     {
         for (auto& node : inventory.nodes)
@@ -318,11 +326,13 @@ static MemoryPlan::Stage place_stage(std::string& error, Component component, St
         };
         const auto select = [&](const StageMemory& plan, uint64_t upload, uint64_t tiles)
         {
+            const uint64_t shortfall = plan.disk_weights - std::min(plan.disk_weights, available.disk_available);
             if (fits(plan, ram_budget, vram_budget, available)
-                && std::tie(upload, tiles, plan.disk_weights)
-                    < std::tie(best_upload, best_tiles, candidate.selected.disk_weights))
+                && std::tie(shortfall, upload, tiles, plan.disk_weights)
+                    < std::tie(best_shortfall, best_upload, best_tiles, candidate.selected.disk_weights))
             {
                 candidate.selected = plan;
+                best_shortfall = shortfall;
                 best_upload = upload;
                 best_tiles = tiles;
             }
@@ -757,6 +767,13 @@ static MemoryPlan plan_attention_memory(std::string& error, const std::string& m
                     + std::to_string(mib(candidate.minimum.ram)) + " MiB RAM and "
                     + std::to_string(mib(candidate.minimum.vram)) + " MiB VRAM with paged weights under this plan";
         }
+        else if (candidate.selected.disk_weights > available.disk_available)
+        {
+            result.feasible = false;
+            result.disk_shortfall = true;
+            if (result.failure.empty())
+                result.failure = weight_disk_shortfall(component, candidate.selected.disk_weights, available);
+        }
         result.stages[i] = std::move(candidate);
     }
 
@@ -767,9 +784,10 @@ MemoryPlan plan_memory(std::string& error, const std::string& model, const ncnn:
     const std::vector<MemoryWorkload>& workloads, uint64_t ram_budget, uint64_t vram_budget, bool estimate,
     const AttentionKernels* attention)
 {
-    const auto available = query_memory(error, device);
+    auto available = query_memory(error, device);
     if (!error.empty())
         return {};
+    query_weight_disk(available);
     const bool grouped = attention && attention->unpacked && (!attention->cache || attention->unpacked_segmented);
     if (estimate && (ram_budget > available.ram_available + available.process_anonymous
         || vram_budget > available.vram_available))
@@ -812,7 +830,8 @@ bool stage_memory_fits(const MemoryPlan& plan, Component component, const Memory
 {
     const auto& stage = plan.stages[static_cast<size_t>(component)];
     const uint64_t ram = stage.input ? stage_ram_limit(plan, *stage.input, available) : plan.ram_budget;
-    return fits(stage.selected, ram, std::min(plan.vram_budget, available.vram_available), available);
+    return fits(stage.selected, ram, std::min(plan.vram_budget, available.vram_available), available)
+        && stage.selected.disk_weights <= available.disk_available;
 }
 
 StageMemory replan_stage(std::string& error, const MemoryPlan& plan, Component component,
@@ -827,7 +846,12 @@ StageMemory replan_stage(std::string& error, const MemoryPlan& plan, Component c
     if (!error.empty())
         return {};
     if (candidate.selected.vram && fits(candidate.selected, ram, vram, available))
-        return candidate.selected;
+    {
+        if (candidate.selected.disk_weights <= available.disk_available)
+            return candidate.selected;
+        error = weight_disk_shortfall(component, candidate.selected.disk_weights, available);
+        return {};
+    }
 
     const auto& minimum = candidate.minimum.vram ? candidate.minimum : stage.selected;
     char message[384];

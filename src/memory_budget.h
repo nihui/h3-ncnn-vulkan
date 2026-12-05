@@ -77,6 +77,7 @@ struct MemoryPlan
     bool native_attention = false;
     int attention_unpack_heads = 0;
     bool feasible = true;
+    bool disk_shortfall = false;
     std::string failure;
 };
 

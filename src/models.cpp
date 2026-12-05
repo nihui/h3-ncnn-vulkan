@@ -15,8 +15,6 @@
 
 #include <chrono>
 #include <cstdio>
-#include <cstdlib>
-#include <filesystem>
 #include <thread>
 
 namespace h3
@@ -134,18 +132,10 @@ ncnn::Net* H3ModelSet::prepare(std::string& error, Component component)
 
     const bool bf16 = model_bf16(component);
     auto plan = memory_plan_.stages[static_cast<size_t>(component)].selected;
-    std::filesystem::path temporary;
+    MemorySnapshot available;
     if (plan.vram)
     {
-        const auto disk_available = [&]()
-        {
-            std::error_code ec;
-            const char* directory = std::getenv("H3_WEIGHT_TMPDIR");
-            temporary = directory ? std::filesystem::path(directory) : std::filesystem::temp_directory_path(ec);
-            const auto space = ec ? std::filesystem::space_info {} : std::filesystem::space(temporary, ec);
-            return ec ? uint64_t(0) : uint64_t(space.available);
-        };
-        auto available = query_memory(error, device());
+        available = query_memory(error, device());
         const bool released = released_;
         released_ = false;
         if (!error.empty())
@@ -158,7 +148,7 @@ ncnn::Net* H3ModelSet::prepare(std::string& error, Component component)
                 return nullptr;
         }
         if (plan.disk_weights || !stage_memory_fits(memory_plan_, component, available))
-            available.disk_available = disk_available();
+            query_weight_disk(available);
         if (!stage_memory_fits(memory_plan_, component, available))
         {
             plan = replan_stage(error, memory_plan_, component, device(), available);
@@ -193,7 +183,7 @@ ncnn::Net* H3ModelSet::prepare(std::string& error, Component component)
         net->opt.weight_device_memory_limit = static_cast<size_t>(plan.vram_weight_limit);
         net->opt.weight_host_memory_limit = static_cast<size_t>(plan.host_weight_limit);
         if (plan.disk_weights)
-            net->set_weight_file_directory(temporary.string().c_str());
+            net->set_weight_file_directory(available.disk_directory.c_str());
     }
     const bool transformer = component == Component::TransformerCore || component == Component::ReferenceTransformerCore;
     const bool rough = cache_ && transformer;

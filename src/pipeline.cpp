@@ -515,7 +515,7 @@ bool generate(std::string& error, const RuntimeConfig& config, const GenerateReq
     print_memory_plan(plan, config.estimate_memory);
     if (!plan.feasible)
     {
-        if (!config.estimate_memory || config.ram_budget || config.vram_budget)
+        if (!config.estimate_memory || config.ram_budget || config.vram_budget || plan.disk_shortfall)
         {
             error = plan.failure;
             return false;
