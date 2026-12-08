@@ -739,23 +739,23 @@ static MemoryPlan plan_attention_memory(std::string& error, const std::string& m
             layout.subgroup_reductions = layout.subgroup_reductions && model_subgroup_ops(component, device);
             const std::string prefix = model + "/" + model_path(component);
             const bool inspect = !models.graphs[i];
+            MemoryGraph base;
             WeightSpans spans;
             if (inspect)
             {
                 auto graph = read_memory_graph(error, prefix + ".ncnn.param");
                 if (!graph)
                     return {};
-                MemoryGraph inventory = *graph;
-                inspect_weight_storage(error, prefix + ".ncnn.bin", inventory, layout.gemm_scaled_fp16 ? &spans : nullptr);
+                base = *graph;
+                inspect_weight_storage(error, prefix + ".ncnn.bin", base, layout.gemm_scaled_fp16 ? &spans : nullptr);
                 if (!error.empty())
                 {
                     error = std::string(component_name(component)) + ": " + error;
                     return {};
                 }
-                models.graphs[i] = std::move(inventory);
             }
 
-            auto inventory = *models.graphs[i];
+            auto inventory = inspect ? base : *models.graphs[i];
             if (transformer)
                 prepare_transformer_graph(error, inventory, requests[i].front().rough, 1024, 3, attention && attention->pipeline(true, unpack_heads),
                     attention && attention->pack_keys_values(), scaled_fp16);
@@ -767,7 +767,10 @@ static MemoryPlan plan_attention_memory(std::string& error, const std::string& m
             if (!error.empty())
                 return {};
             if (inspect)
-                models.graphs[i]->gemm_unscaled_rows = inventory.gemm_unscaled_rows;
+            {
+                base.gemm_unscaled_rows = inventory.gemm_unscaled_rows;
+                models.graphs[i] = std::move(base);
+            }
 
             auto input = std::make_shared<StageMemoryInput>();
             input->inventory = std::move(inventory);
@@ -830,15 +833,39 @@ static MemoryPlan plan_precision_memory(std::string& error, const std::string& m
 
     MemoryPlan preferred;
     preferred.feasible = false;
-    for (int heads : {16, 8, 4})
+    std::optional<MemoryPlan> limited;
+    MemoryPlan minimums;
+    std::string planning_error;
+    const auto merge_minimum = [](MemoryPlan& plan, const MemoryPlan& trial)
+    {
+        for (size_t i = 0; i < trial.stages.size(); i++)
+        {
+            auto& minimum = plan.stages[i].minimum;
+            const auto& other = trial.stages[i].minimum;
+            if (other.vram && (!minimum.vram || other.vram < minimum.vram))
+                minimum = other;
+        }
+    };
+    for (int heads : { 16, 8, 4 })
     {
         if (heads == 16 && !scaled_grouped)
             continue;
         std::string trial_error;
         auto trial = plan_attention_memory(trial_error, model, device, workloads, ram_budget, vram_budget, estimate,
             grouped ? attention : nullptr, grouped ? heads : 0, available, scaled_fp16, models);
-        if (!trial_error.empty() || !trial.feasible)
+        if (!trial_error.empty())
         {
+            planning_error = std::move(trial_error);
+            if (!grouped)
+                break;
+            continue;
+        }
+        if (scaled_grouped && estimate)
+            merge_minimum(minimums, trial);
+        if (!trial.feasible)
+        {
+            if (scaled_grouped && (!limited || !limited->feasible))
+                limited = std::move(trial);
             if (!grouped)
                 break;
             continue;
@@ -848,27 +875,39 @@ static MemoryPlan plan_precision_memory(std::string& error, const std::string& m
         const auto core = static_cast<size_t>(Component::TransformerCore);
         const auto ref = static_cast<size_t>(Component::ReferenceTransformerCore);
         if (heads == 16 && (trial.stages[core].selected.paged || trial.stages[ref].selected.paged))
+        {
+            limited = std::move(trial);
             continue;
+        }
         trial.native_attention = prefer_native;
         if (!estimate)
             return trial;
 
         if (!preferred.feasible)
             preferred = std::move(trial);
-        else
-            for (size_t i = 0; i < trial.stages.size(); i++)
-                if (trial.stages[i].minimum.vram < preferred.stages[i].minimum.vram)
-                    preferred.stages[i].minimum = trial.stages[i].minimum;
-        if (heads != 16)
+        if (!scaled_grouped)
             break;
+    }
+    if (scaled_grouped)
+    {
+        if (preferred.feasible)
+        {
+            merge_minimum(preferred, minimums);
+            return preferred;
+        }
+        if (limited)
+        {
+            merge_minimum(*limited, minimums);
+            return std::move(*limited);
+        }
+        error = std::move(planning_error);
+        return preferred;
     }
     auto compact = plan_attention_memory(error, model, device, workloads, ram_budget, vram_budget, estimate, attention, 0, available, scaled_fp16, models);
     if (!preferred.feasible)
         return compact;
     if (error.empty())
-        for (size_t i = 0; i < preferred.stages.size(); i++)
-            if (compact.stages[i].minimum.vram < preferred.stages[i].minimum.vram)
-                preferred.stages[i].minimum = compact.stages[i].minimum;
+        merge_minimum(preferred, compact);
     error.clear();
     return preferred;
 }
@@ -888,7 +927,7 @@ MemoryPlan plan_memory(std::string& error, const std::string& model, const ncnn:
             (unsigned long long)(available.vram_available / kMiB));
 
     const auto& info = device->info;
-    const bool scaled_fp16 = !info.support_bf16_cooperative_matrix()
+    const bool scaled_fp16 = !supports_native_bf16_cooperative_matrix(info)
         && info.support_fp16_arithmetic() && info.support_cooperative_matrix();
     ModelInventory models;
     auto preferred = plan_precision_memory(error, model, device, workloads, ram_budget, vram_budget, estimate,

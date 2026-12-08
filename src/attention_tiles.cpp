@@ -104,7 +104,7 @@ void create_attention_kernels(AttentionKernels& kernels, const ncnn::VulkanDevic
     const bool compute_subgroups = info.querySubgroupProperties().supportedStages & VK_SHADER_STAGE_COMPUTE_BIT;
     const bool can_set = info.support_subgroup_size_control()
         && (info.querySubgroupSizeControlProperties().requiredSubgroupSizeStages & VK_SHADER_STAGE_COMPUTE_BIT);
-    const bool native_bf16 = info.support_bf16_cooperative_matrix();
+    const bool native_bf16 = supports_native_bf16_cooperative_matrix(info);
     const bool khr = info.support_VK_KHR_cooperative_matrix();
     const bool spirv_16 = info.queryMaintenance4Features().maintenance4;
     const auto supports_subgroup_size = [&](int sg)

@@ -18,6 +18,12 @@
 
 namespace h3
 {
+bool supports_native_bf16_cooperative_matrix(const ncnn::GpuInfo& info)
+{
+    return info.support_bf16_storage() && info.support_bf16_cooperative_matrix()
+        && info.support_VK_KHR_cooperative_matrix();
+}
+
 namespace
 {
 enum class WeightLayout
@@ -71,8 +77,7 @@ bool cooperative_tile(CooperativeTile& tile, const ncnn::VulkanDevice* device, c
     int rows, int k, int n, bool gate, bool live, bool allow_scaled_fp16 = true, bool allow_packed_a = true)
 {
     const auto& info = device->info;
-    const bool native_bf16 = opt.use_bf16_storage && info.support_bf16_cooperative_matrix()
-        && info.support_VK_KHR_cooperative_matrix();
+    const bool native_bf16 = opt.use_bf16_storage && supports_native_bf16_cooperative_matrix(info);
     const auto& limits = info.physicalDeviceProperties().limits;
     tile.scaled_fp16 = allow_scaled_fp16 && gate && !native_bf16 && !live
         && (opt.use_bf16_storage || opt.use_bf16_packed) && info.support_fp16_arithmetic()
@@ -526,6 +531,8 @@ public:
 
     int load_model(const ncnn::ModelBin& mb) override
     {
+        if (!vkdev)
+            return -1;
         const int threads = std::clamp(opt_.num_threads, 1, 8);
         const auto load = [&](FFNWeights& weights, int k, int n, bool scaled_fp16 = false)
         {
@@ -542,7 +549,7 @@ public:
 
     int create_pipeline(const ncnn::Option& opt) override
     {
-        if ((!opt.use_bf16_packed && !opt.use_bf16_storage) || opt.use_fp16_packed || opt.use_fp16_storage
+        if (!vkdev || (!opt.use_bf16_packed && !opt.use_bf16_storage) || opt.use_fp16_packed || opt.use_fp16_storage
             || opt.use_fp16_arithmetic)
             return -1;
         const auto create_projections = [&](bool scaled_fp16, bool packed_a)
@@ -720,8 +727,8 @@ public:
                     const unsigned local_size = pack_a_->local_size_x();
                     const uint64_t rows = padded_rows / 4;
                     const uint64_t groups = projection.scaled_fp16 ? rows : (rows * k + local_size - 1) / local_size;
-                    const int groups_x = int(std::min<uint64_t>({groups, limits.maxComputeWorkGroupCount[0],
-                        std::numeric_limits<int>::max() / local_size}));
+                    const int groups_x = int(std::min<uint64_t>({ groups, limits.maxComputeWorkGroupCount[0],
+                        std::numeric_limits<int>::max() / local_size }));
                     const uint64_t groups_y = (groups - 1) / groups_x + 1;
                     if (groups_y > std::numeric_limits<int>::max() || groups_y > limits.maxComputeWorkGroupCount[1])
                         return -1;
@@ -733,18 +740,20 @@ public:
                     dispatcher.w = groups_x * local_size;
                     dispatcher.h = groups_y;
                     dispatcher.c = 1;
+                    std::vector<ncnn::VkMat> pack_bindings = { src, activation };
                     if (projection.scaled_fp16)
                     {
                         auto row_scales = scales;
                         row_scales.w = count;
                         row_scales.cstep = row_scales.nstep = count;
-                        cmd.record_pipeline(pack_a_.get(), { src, activation, row_scales }, constants, dispatcher);
+                        pack_bindings.push_back(row_scales);
                         bindings.push_back(row_scales);
                         bindings.push_back(weight_scales);
                         bindings.push_back(src);
                     }
-                    else
-                        cmd.record_pipeline(pack_a_.get(), { src, activation }, constants, dispatcher);
+                    if (!valid_bindings(pack_bindings, limits))
+                        return -1;
+                    cmd.record_pipeline(pack_a_.get(), pack_bindings, constants, dispatcher);
                     bindings[0] = activation;
                 }
                 if (!dispatch(projection, bindings, k, n, count, in_pack, i ? pack : hp,
@@ -758,14 +767,21 @@ public:
     }
 
 private:
+    static bool valid_bindings(const std::vector<ncnn::VkMat>& bindings, const VkPhysicalDeviceLimits& limits)
+    {
+        for (const auto& buffer : bindings)
+            if (buffer.empty() || buffer.buffer_capacity() > limits.maxStorageBufferRange
+                || buffer.buffer_offset() % limits.minStorageBufferOffsetAlignment)
+                return false;
+        return true;
+    }
+
     bool dispatch(const Projection& projection, const std::vector<ncnn::VkMat>& bindings, int k, int n,
         int rows, int in_pack, int out_pack, int rank, float scale, ncnn::VkCompute& cmd) const
     {
         const auto& limits = vkdev->info.physicalDeviceProperties().limits;
-        for (const auto& buffer : bindings)
-            if (buffer.buffer_capacity() > limits.maxStorageBufferRange
-                || buffer.buffer_offset() % limits.minStorageBufferOffsetAlignment)
-                return false;
+        if (!valid_bindings(bindings, limits))
+            return false;
         const int gx = (n - 1) / projection.tile_n + 1;
         const int gy = (rows - 1) / projection.tile_m + 1;
         if (unsigned(gx) > limits.maxComputeWorkGroupCount[0] || unsigned(gy) > limits.maxComputeWorkGroupCount[1]
@@ -812,9 +828,9 @@ FfnWeightLayout ffn_weight_layout(const ncnn::VulkanDevice* device, const ncnn::
 {
     CooperativeTile tile;
     if (!cooperative_tile(tile, device, opt, rows, k, n, gate, live, scaled_fp16))
-        return {n, 0};
-    return {packed_columns(n, tile.n * tile.sg_n * tile.wg_n),
-        tile.packed_a ? tile.m * tile.sg_m * tile.wg_m : 0, tile.scaled_fp16};
+        return { n, 0 };
+    return { packed_columns(n, tile.n * tile.sg_n * tile.wg_n),
+        tile.packed_a ? tile.m * tile.sg_m * tile.wg_m : 0, tile.scaled_fp16 };
 }
 
 bool register_h3ffn(ncnn::Net& net)

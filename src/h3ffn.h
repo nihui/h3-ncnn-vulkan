@@ -6,6 +6,7 @@
 
 namespace ncnn
 {
+class GpuInfo;
 class Net;
 class Option;
 class VulkanDevice;
@@ -28,6 +29,7 @@ struct FfnWeightLayout
     int conversion_row_alignment = 0;
     bool scaled_fp16 = false;
 };
+bool supports_native_bf16_cooperative_matrix(const ncnn::GpuInfo& info);
 FfnWeightLayout ffn_weight_layout(const ncnn::VulkanDevice* device, const ncnn::Option& opt,
     int rows, int k, int n, bool gate, bool live, bool scaled_fp16);
 bool register_h3ffn(ncnn::Net& net);

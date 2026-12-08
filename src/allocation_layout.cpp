@@ -85,10 +85,11 @@ AllocationLayout query_allocation_layout(const ncnn::VulkanDevice* device, bool 
     const uint32_t reduction = VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT;
     result.subgroup_reductions = info.subgroup_size() >= 4 && info.subgroup_size() <= 128
         && (info.support_subgroup_ops() & reduction) == reduction;
-    const bool cooperative = bf16 && info.support_bf16_cooperative_matrix() && info.support_bf16_storage() && info.vendor_id() != 0x5143;
-    const bool ffn_emulation = scaled_fp16 && bf16 && !info.support_bf16_cooperative_matrix()
+    const bool native_bf16 = bf16 && supports_native_bf16_cooperative_matrix(info);
+    const bool cooperative = native_bf16 && info.vendor_id() != 0x5143;
+    const bool ffn_emulation = scaled_fp16 && bf16 && !native_bf16
         && info.support_fp16_arithmetic() && info.support_cooperative_matrix();
-    if ((cooperative && info.support_bf16_storage() && info.support_cooperative_matrix()) || ffn_emulation)
+    if (cooperative || ffn_emulation)
     {
         ncnn::Option opt;
         opt.use_vulkan_compute = true;

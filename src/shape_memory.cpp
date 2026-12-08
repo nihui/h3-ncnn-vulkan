@@ -1344,11 +1344,11 @@ private:
             const bool retain = tile < rows && (keep & (1 << i));
             const auto weight = [&](uint64_t elements, uint32_t scalar, std::vector<size_t>& dispatch)
             {
-                if (!elements)
+                if (!elements || !error.empty())
                     return;
                 if (retain)
                 {
-                    record("_prepare_" + std::to_string(index), {index});
+                    record("_prepare_" + std::to_string(index), { index });
                     if (placements_)
                     {
                         const auto it = placements_->find(node.name);
@@ -1358,17 +1358,17 @@ private:
                             return;
                         }
                         if (it->second[index] != 0)
-                            workspace.push_back(allocate(error, shape({elements}, scalar, false), node.name + " retained weight"));
+                            workspace.push_back(allocate(error, shape({ elements }, scalar, false), node.name + " retained weight"));
                     }
                 }
                 else
                     dispatch.push_back(index);
                 index++;
             };
-            for (size_t j = 0; j < w.elements.size() && error.empty(); j++)
-                weight(w.elements[j], 2, j == 1 ? low[i] : base[i]);
-            if (error.empty())
-                weight(w.scales, 4, base[i]);
+            weight(w.elements[0], 2, base[i]);
+            weight(w.scales, 4, base[i]);
+            weight(w.elements[1], 2, low[i]);
+            weight(w.elements[2], 2, base[i]);
             if (!error.empty())
                 return;
         }
@@ -2415,13 +2415,20 @@ void inspect_gemm_weights(std::string& error, const std::string& path, MemoryGra
     ncnn::Mat data;
     for (const auto& node : graph.nodes)
     {
-        if (node.type != "Gemm" || !gemm_tile(error, graph, node, layout).scaled_fp16)
+        if (node.type != "Gemm")
             continue;
-        const bool constant[] = {node.integer(error, 4) != 0, node.integer(error, 5) != 0};
+        const auto tile = gemm_tile(error, graph, node, layout);
+        if (!error.empty())
+            return;
+        if (!tile.scaled_fp16)
+            continue;
+        const bool constant[] = { node.integer(error, 4) != 0, node.integer(error, 5) != 0 };
+        if (!error.empty())
+            return;
         if (!constant[0] && !constant[1])
             continue;
         const auto found = spans.find(node.name);
-        if (found == spans.end())
+        if (found == spans.end() || found->second.size() < size_t(constant[0]) + constant[1])
         {
             error = "missing scaled Gemm weight: " + node.name;
             return;
@@ -2447,8 +2454,10 @@ void inspect_gemm_weights(std::string& error, const std::string& path, MemoryGra
                 return;
             }
             const bool transposed = i ? node.integer(error, 3) == 0 : node.integer(error, 2) != 0;
-            graph.gemm_unscaled_rows[node.name][i] = count_unscaled_gemm_rows(data.data, span.tag,
-                node.integer(error, 7 + i), node.integer(error, 9), transposed);
+            const uint64_t rows = node.integer(error, 7 + i), k = node.integer(error, 9);
+            if (!error.empty())
+                return;
+            graph.gemm_unscaled_rows[node.name][i] = count_unscaled_gemm_rows(data.data, span.tag, rows, k, transposed);
         }
     }
 }
