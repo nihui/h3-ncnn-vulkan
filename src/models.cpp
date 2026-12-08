@@ -116,6 +116,8 @@ H3ModelSet::~H3ModelSet()
 void H3ModelSet::set_memory_plan(MemoryPlan plan)
 {
     attention_->unpack_heads = plan.attention_unpack_heads;
+    attention_->scaled_heads = plan.attention_scaled_heads;
+    attention_->use_scaled_fp16 = plan.scaled_fp16;
     memory_plan_ = std::move(plan);
 }
 
@@ -206,7 +208,7 @@ ncnn::Net* H3ModelSet::prepare(std::string& error, Component component)
                 return nullptr;
             }
             prepare_transformer_graph(error, graph, rough, plan.ffn_rows, plan.ffn_keep_weights, attention && attention->pipeline(true, attention->unpack_heads),
-                attention && attention->pack_keys_values());
+                attention && attention->pack_keys_values(), memory_plan_.scaled_fp16);
             if (!error.empty())
                 return nullptr;
         }

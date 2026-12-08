@@ -5,7 +5,9 @@
 #include "h3ffn.h"
 #include "transformer_tiles.h"
 #include "filesystem_utils.h"
+#include <mat.h>
 #include <algorithm>
+#include <cmath>
 #include <filesystem>
 #include <fstream>
 #include <limits>
@@ -17,6 +19,7 @@ namespace h3
 namespace
 {
 constexpr uint64_t MiB = 1024 * 1024;
+
 void release_range(std::vector<BufferRange>& ranges, BufferRange value)
 {
     // VkBlobAllocator searches ranges in insertion order on the next allocation.
@@ -65,6 +68,27 @@ uint64_t multiply(std::string& error, uint64_t a, uint64_t b)
     }
     return a * b;
 }
+GemmTile gemm_tile(std::string& error, const MemoryGraph& graph, const MemoryNode& node, const AllocationLayout& layout)
+{
+    if (!layout.gemm_tile || (node.integer(error, 31) & 4) || node.integer(error, 18))
+        return {};
+    const uint64_t m = node.integer(error, 7), n = node.integer(error, 8), k = node.integer(error, 9);
+    const bool constant_a = node.integer(error, 4), constant_b = node.integer(error, 5);
+    const auto tile = layout.gemm_tile(m, n, k);
+    if (!tile.scaled_fp16)
+        return tile;
+
+    const uint64_t padded_k = aligned_memory_bytes(error, k, tile.k);
+    const uint64_t packed_a = multiply(error, aligned_memory_bytes(error, m, tile.m), padded_k);
+    const uint64_t packed_b = multiply(error, aligned_memory_bytes(error, n, tile.n), padded_k);
+    const auto unscaled = graph.gemm_unscaled_rows.find(node.name);
+    if ((constant_a && packed_a > INT32_MAX) || (constant_b && packed_b > INT32_MAX)
+        || (unscaled != graph.gemm_unscaled_rows.end()
+            && ((constant_a && unscaled->second[0]) || (constant_b && unscaled->second[1] == n))))
+        return {};
+    return tile;
+}
+
 uint64_t product(std::string& error, const std::vector<uint64_t>& values)
 {
     uint64_t result = 1;
@@ -225,26 +249,36 @@ bool storage_buffer_fits(std::string& error, const AllocationLayout& layout, uin
 
 // The high adapter is read directly by the epilogue. Only base and low
 // projections use cooperative matrix weight panels.
-std::array<uint64_t, 3> ffn_weight_elements(std::string& error, const AllocationLayout& layout,
+struct FfnWeightSizes
+{
+    std::array<uint64_t, 3> elements;
+    uint64_t scales;
+    uint64_t conversion_row_alignment;
+};
+
+FfnWeightSizes ffn_weight_sizes(std::string& error, const AllocationLayout& layout,
     int rows, uint64_t k, uint64_t n, bool gate, uint64_t rank)
 {
     const uint64_t stride = aligned_memory_bytes(error, rank, 4);
     const uint64_t banks = gate ? 2 : 1;
-    const auto columns = [&](uint64_t width, bool paired)
+    const auto columns = [&](uint64_t width, bool paired, bool live)
     {
-        if (!layout.ffn_weight_columns)
-            return width;
-        if (rows > 0 && k <= INT32_MAX && width <= INT32_MAX)
+        if (width <= INT32_MAX && k <= INT32_MAX && rows > 0)
         {
-            const int padded = layout.ffn_weight_columns(rows, int(k), int(width), paired);
-            if (padded > 0 && uint64_t(padded) >= width)
-                return uint64_t(padded);
+            const auto weight = layout.ffn_weight_layout
+                ? layout.ffn_weight_layout(rows, int(k), int(width), paired, live)
+                : FfnWeightLayout {int(width), 0};
+            if (weight.columns > 0 && uint64_t(weight.columns) >= width)
+                return weight;
         }
         error = "invalid FFN weight dimensions";
-        return uint64_t(0);
+        return FfnWeightLayout {};
     };
-    return { multiply(error, multiply(error, banks, columns(n, gate)), k),
-        rank ? multiply(error, columns(stride, false), k) : 0, multiply(error, multiply(error, banks, n), stride) };
+    const auto base = columns(n, gate, rank != 0);
+    const uint64_t low = rank ? columns(stride, false, true).columns : 0;
+    return {{ multiply(error, multiply(error, banks, base.columns), k), multiply(error, low, k),
+                multiply(error, multiply(error, banks, n), stride) },
+        base.scaled_fp16 ? banks * base.columns : 0, uint64_t(base.conversion_row_alignment)};
 }
 
 class GraphReplay
@@ -1179,14 +1213,19 @@ private:
                         }
             }
             result.push_back(allocate(error, out[0], node.name, false));
-            if (limits.unpack_heads)
+            if (limits.unpack_heads || limits.scaled_fp16)
                 for (int count : groups)
                 {
                     std::vector<Value> copies;
-                    for (const auto& p : planes)
-                        if (p.rows && p.pack == 4)
+                    if (limits.scaled_fp16)
+                        copies.push_back(allocate(error, shape({uint64_t(count)}, 4, false), node.name + " attention range flags"));
+                    for (size_t i = 0; i < planes.size(); i++)
+                    {
+                        const auto& p = planes[i];
+                        if (p.rows && (limits.scaled_fp16 ? i != 3 : p.pack == 4))
                             copies.push_back(allocate(error, shape({kDiTHeadWidth, uint64_t(p.rows), uint64_t(count)}, 2, false),
-                                node.name + " head unpack"));
+                                node.name + " head conversion"));
+                    }
                     if (!error.empty())
                         return;
                     for (auto& copy : copies)
@@ -1287,9 +1326,9 @@ private:
         if (!error.empty())
             return;
 
-        // A retained deferred tensor is resolved into the streaming pool, then
-        // cloned into the same allocator as the FFN workspace, once per forward.
-        const size_t down = ranks[0] ? 3 : 1;
+        const FfnWeightSizes weights[] = { ffn_weight_sizes(error, layout_, cap, d, f, true, ranks[0]),
+            ffn_weight_sizes(error, layout_, cap, f, d, false, ranks[1]) };
+        const uint64_t conversion_alignment = std::max(weights[0].conversion_row_alignment, weights[1].conversion_row_alignment);
         const auto record = [&](const std::string& suffix, std::vector<size_t> tensors)
         {
             const std::string name = node.name + " " + suffix;
@@ -1298,36 +1337,52 @@ private:
             usage_.execution_order.push_back(name);
         };
         std::array<std::vector<size_t>, 2> base, low;
+        size_t index = 0;
         for (int i = 0; i < 2; i++)
         {
-            const size_t first = i ? down : 0;
+            const auto& w = weights[i];
             const bool retain = tile < rows && (keep & (1 << i));
-            const auto elements = retain && placements_
-                ? ffn_weight_elements(error, layout_, cap, i ? f : d, i ? d : f, i == 0, ranks[i])
-                : std::array<uint64_t, 3> {};
-            if (!error.empty())
-                return;
-            for (size_t j = 0; j < (ranks[i] ? 3u : 1u); j++)
+            const auto weight = [&](uint64_t elements, uint32_t scalar, std::vector<size_t>& dispatch)
             {
-                const size_t index = first + j;
+                if (!elements)
+                    return;
                 if (retain)
                 {
-                    record("_prepare_" + std::to_string(index), { index });
-                    if (!placements_)
-                        continue;
-                    const auto it = placements_->find(node.name);
-                    if (it == placements_->end() || index >= it->second.size())
+                    record("_prepare_" + std::to_string(index), {index});
+                    if (placements_)
                     {
-                        error = "missing FFN weight placement at " + node.name;
-                        return;
+                        const auto it = placements_->find(node.name);
+                        if (it == placements_->end() || index >= it->second.size())
+                        {
+                            error = "missing FFN weight placement at " + node.name;
+                            return;
+                        }
+                        if (it->second[index] != 0)
+                            workspace.push_back(allocate(error, shape({elements}, scalar, false), node.name + " retained weight"));
                     }
-                    if (it->second[index] != 0)
-                        workspace.push_back(allocate(error, shape({ elements[j] }, 2, false), node.name + " retained weight"));
                 }
                 else
-                    (j == 1 ? low[i] : base[i]).push_back(index);
-            }
+                    dispatch.push_back(index);
+                index++;
+            };
+            for (size_t j = 0; j < w.elements.size() && error.empty(); j++)
+                weight(w.elements[j], 2, j == 1 ? low[i] : base[i]);
+            if (error.empty())
+                weight(w.scales, 4, base[i]);
+            if (!error.empty())
+                return;
         }
+        if (conversion_alignment)
+        {
+            const uint64_t width = std::max(weights[0].conversion_row_alignment ? d : 0, weights[1].conversion_row_alignment ? f : 0);
+            const uint64_t padded_rows = aligned_memory_bytes(error, tile, conversion_alignment);
+            workspace.push_back(allocate(error, shape({width, padded_rows}, 2, false), node.name + " packed activation"));
+            if (weights[0].scales)
+                workspace.push_back(allocate(error, shape({tile}, 4, false), node.name + " activation scales"));
+        }
+        if (!error.empty())
+            return;
+
         for (uint64_t first = 0; first < rows; first += tile)
         {
             usage_.ffn_tiles++;
@@ -1613,8 +1668,16 @@ private:
                 if (!error.empty())
                     return;
 
-                usage_.weight_early_tensors[node.name] = { static_cast<size_t>(node.integer(error, 4) != 0)
-                    + static_cast<size_t>(node.integer(error, 5) != 0) };
+                const bool constant_a = node.integer(error, 4), constant_b = node.integer(error, 5);
+                size_t bias_index = size_t(constant_a) + constant_b;
+                const auto tile = gemm_tile(error, graph_, node, layout_);
+                if (tile.scaled_fp16)
+                {
+                    const auto unscaled = graph_.gemm_unscaled_rows.find(node.name);
+                    bias_index += constant_a + constant_b;
+                    bias_index += constant_b && unscaled != graph_.gemm_unscaled_rows.end() && unscaled->second[1] != 0;
+                }
+                usage_.weight_early_tensors[node.name] = {bias_index};
                 if (!error.empty())
                     return;
 
@@ -1721,6 +1784,33 @@ private:
                 }
                 else
                     result.push_back(allocate(error, out, node.name));
+            }
+            if (layout_.gpu && node.type == "Gemm")
+            {
+                const auto tile = gemm_tile(error, graph_, node, layout_);
+                if (!error.empty())
+                    return;
+                if (tile.scaled_fp16)
+                {
+                    const bool constant_a = node.integer(error, 4), constant_b = node.integer(error, 5);
+                    const uint64_t m = out_shapes[0].dimensions[1], n = out_shapes[0].dimensions[0];
+                    const uint64_t k = constant_a || constant_b || node.integer(error, 9) ? uint64_t(node.integer(error, 9))
+                        : input_shapes[0].dimensions[node.integer(error, 2) != 0];
+                    const uint64_t padded_k = aligned_memory_bytes(error, k, tile.k);
+                    const auto pack = [&](uint64_t rows, uint64_t alignment, const char* operand)
+                    {
+                        const uint64_t packed = multiply(error, aligned_memory_bytes(error, rows, alignment), padded_k);
+                        gemm_scratch.push_back(allocate(error, shape({packed}, 2, false), node.name + " packed " + operand));
+                        if (error.empty())
+                            gemm_scratch.push_back(allocate(error, shape({rows}, 4, false), node.name + " scales " + operand));
+                    };
+                    if (!constant_a)
+                        pack(m, tile.m, "A");
+                    if (error.empty() && !constant_b)
+                        pack(n, tile.n, "B");
+                    if (!error.empty())
+                        return;
+                }
             }
             std::vector<Value> scratch;
             if (!request_.external_operators)
@@ -2276,6 +2366,93 @@ void inspect_weight_storage(std::string& error, const std::string& path, MemoryG
         return;
     }
 }
+uint64_t count_unscaled_gemm_rows(const void* weights, uint32_t tag, uint64_t rows, uint64_t k, bool transposed)
+{
+    const auto* narrow = static_cast<const uint16_t*>(weights);
+    const auto* wide = static_cast<const float*>(weights);
+    const auto exponent = [&](uint64_t index)
+    {
+        if (tag == 0x01348B83u)
+            return int(narrow[index] & 0x7fffu) >> 7;
+        const float value = tag == 0x01306B47u ? ncnn::float16_to_float32(narrow[index]) : wide[index];
+        return int(ncnn::float32_to_bfloat16(std::fabs(value))) >> 7;
+    };
+    uint64_t unscaled = 0;
+#if _OPENMP
+#pragma omp parallel for num_threads(8) reduction(+:unscaled)
+#endif
+    for (int64_t first = 0; first < int64_t(rows); first += 64)
+    {
+        const auto count = std::min<uint64_t>(64, rows - first);
+        int lo[64], hi[64] = {};
+        std::fill_n(lo, count, 255);
+        const auto update = [&](uint64_t row, uint64_t index)
+        {
+            const int e = exponent(index);
+            if (e)
+                lo[row] = std::min(lo[row], e);
+            hi[row] = std::max(hi[row], e);
+        };
+        if (transposed)
+            for (uint64_t col = 0; col < k; col++)
+                for (uint64_t row = 0; row < count; row++)
+                    update(row, col * rows + first + row);
+        else
+            for (uint64_t row = 0; row < count; row++)
+                for (uint64_t col = 0; col < k; col++)
+                    update(row, (first + row) * k + col);
+        for (uint64_t row = 0; row < count; row++)
+            if (hi[row] && lo[row] - 127 - std::max(hi[row] - 142, -112) < -14)
+                unscaled++;
+    }
+    return unscaled;
+}
+
+void inspect_gemm_weights(std::string& error, const std::string& path, MemoryGraph& graph,
+    const WeightSpans& spans, const AllocationLayout& layout, const std::function<bool(uint64_t, void*)>& patch)
+{
+    std::ifstream file(path, std::ios::binary);
+    ncnn::Mat data;
+    for (const auto& node : graph.nodes)
+    {
+        if (node.type != "Gemm" || !gemm_tile(error, graph, node, layout).scaled_fp16)
+            continue;
+        const bool constant[] = {node.integer(error, 4) != 0, node.integer(error, 5) != 0};
+        if (!constant[0] && !constant[1])
+            continue;
+        const auto found = spans.find(node.name);
+        if (found == spans.end())
+        {
+            error = "missing scaled Gemm weight: " + node.name;
+            return;
+        }
+        const auto& weights = found->second;
+        size_t index = 0;
+        for (int i = 0; i < 2; i++)
+        {
+            if (!constant[i])
+                continue;
+            const auto& span = weights[index++];
+            if (span.bytes / 4 > INT32_MAX)
+            {
+                error = "scaled Gemm weight is too large: " + node.name;
+                return;
+            }
+            if (uint64_t(data.w) * 4 < span.bytes)
+                data.create(int(span.bytes / 4));
+            file.seekg(span.offset);
+            if (data.empty() || !file.read(static_cast<char*>(data.data), span.bytes) || (patch && !patch(span.offset, data.data)))
+            {
+                error = "cannot inspect scaled Gemm weight: " + node.name;
+                return;
+            }
+            const bool transposed = i ? node.integer(error, 3) == 0 : node.integer(error, 2) != 0;
+            graph.gemm_unscaled_rows[node.name][i] = count_unscaled_gemm_rows(data.data, span.tag,
+                node.integer(error, 7 + i), node.integer(error, 9), transposed);
+        }
+    }
+}
+
 uint64_t AllocationLayout::allocation_bytes(std::string& error, uint64_t size, bool staging) const
 {
     if (max_buffer_size && size > max_buffer_size)
@@ -2411,13 +2588,20 @@ std::vector<WeightAllocation> model_weight_allocations(
                     i && down != graph.ffn_down_layers.end() ? down->second : node.name);
                 const uint64_t source = mapping == graph.loading_source_mapping.end() ? 0 : mapping->second;
                 const uint64_t k = i ? f : d, n = i ? d : 2 * f, rank = get(3 + i);
-                const auto packed = ffn_weight_elements(error, layout, get(2, 1024), k, i ? d : f, i == 0, rank);
-                tensor(multiply(error, n, k), packed[0], source, true);
+                const auto packed = ffn_weight_sizes(error, layout, get(2, 1024), k, i ? d : f, i == 0, rank);
+                tensor(multiply(error, n, k), packed.elements[0], source, true);
+                if (packed.scales)
+                {
+                    const uint64_t bytes = multiply(error, 4, packed.scales);
+                    value.tensors.push_back(bytes);
+                    repack_source.push_back(0);
+                    raw = add(error, raw, bytes);
+                }
                 if (rank)
                 {
                     const uint64_t low = multiply(error, rank, k), high = multiply(error, n, rank);
-                    tensor(low, packed[1], aligned_memory_bytes(error, multiply(error, low, 2), 4), true);
-                    tensor(high, packed[2], aligned_memory_bytes(error, multiply(error, high, 2), 4), rank % 4 != 0);
+                    tensor(low, packed.elements[1], aligned_memory_bytes(error, multiply(error, low, 2), 4), true);
+                    tensor(high, packed.elements[2], aligned_memory_bytes(error, multiply(error, high, 2), 4), rank % 4 != 0);
                 }
             }
             // create_pipeline repacks one BF16 matrix at a time. At that point
@@ -2438,34 +2622,42 @@ std::vector<WeightAllocation> model_weight_allocations(
             const uint64_t m = static_cast<uint64_t>(get(7)), n = static_cast<uint64_t>(get(8)),
                            k = static_cast<uint64_t>(get(9));
 
-            const auto packed = layout.gemm_weight_shape && scalar == 2 ? layout.gemm_weight_shape(error, m, n, k)
-                                                         : std::array<uint64_t, 3> { m, n, k };
+            const auto tile = gemm_tile(error, graph, node, layout);
+            const uint64_t packed_k = aligned_memory_bytes(error, k, tile.k);
+            const auto unscaled = graph.gemm_unscaled_rows.find(node.name);
+            const uint64_t fallback = unscaled == graph.gemm_unscaled_rows.end() ? 0 : unscaled->second[1];
             uint64_t source = 0, converted = 0;
-            if (get(4))
+            for (int i = 0; i < 2; i++)
             {
-                source = multiply(error, multiply(error, m, k), 4);
+                if (!get(4 + i))
+                    continue;
+                const uint64_t rows = i ? n : m;
+                const uint64_t packed_rows = aligned_memory_bytes(error, rows, i ? tile.n : tile.m);
+                const uint64_t count = multiply(error, packed_rows, packed_k);
+                const uint64_t bytes = multiply(error, count, scalar);
+                const uint64_t wide = multiply(error, multiply(error, rows, k), 4);
                 if (!error.empty())
                     return {};
-
-                converted = multiply(error, multiply(error, packed[0], packed[2]), 4);
-                if (!error.empty())
-                    return {};
-
-                value.tensors.push_back(multiply(error, multiply(error, packed[0], packed[2]), scalar));
-                if (!error.empty())
-                    return {};
-            }
-            if (get(5))
-            {
-                source = std::max(source, multiply(error, multiply(error, n, k), 4));
-                if (!error.empty())
-                    return {};
-
-                converted = std::max(converted, multiply(error, multiply(error, packed[1], packed[2]), 4));
-                if (!error.empty())
-                    return {};
-
-                value.tensors.push_back(multiply(error, multiply(error, packed[1], packed[2]), scalar));
+                value.tensors.push_back(bytes);
+                if (tile.scaled_fp16)
+                {
+                    source = add(error, source, wide);
+                    const uint64_t scales = multiply(error, rows, 4);
+                    value.tensors.push_back(scales);
+                    converted = add(error, converted, add(error, bytes, scales));
+                    if (i && fallback)
+                    {
+                        const uint64_t stride = aligned_memory_bytes(error, k, 2);
+                        const uint64_t fallback_bytes = multiply(error, multiply(error, stride, fallback), 2);
+                        value.tensors.push_back(fallback_bytes);
+                        converted = add(error, converted, fallback_bytes);
+                    }
+                }
+                else
+                {
+                    source = std::max(source, wide);
+                    converted = std::max(converted, multiply(error, count, 4));
+                }
                 if (!error.empty())
                     return {};
             }
