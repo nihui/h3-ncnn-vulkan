@@ -39,18 +39,18 @@ minimax-h3 text-to-video 832x480, 124 frames, 14GiB RAM budget
 |dit transformer 2nd step(s/it) less is better|RX9060XT|RTX3060|
 |:-:|:-:|:-:|
 |stable-diffusion.cpp (vulkan) 20261127|83.81|375.59|
-|h3-ncnn-vulkan 20261205|39.32|82.57|
+|h3-ncnn-vulkan `feb6a45`|33.24|78.50|
 
 minimax-h3 FL2VA 832x480, 56 frames, 14GiB RAM budget
 |dit transformer step(s/it) less is better|RX9060XT|
 |:-:|:-:|
 |stable-diffusion.cpp (vulkan) 20261127|46.19|
-|h3-ncnn-vulkan 20261205 rough-mode 0|20.55|
-|h3-ncnn-vulkan 20261205 rough-mode 1|19.35|
-|h3-ncnn-vulkan 20261205 rough-mode 2|19.16|
-|h3-ncnn-vulkan 20261205 rough-mode 3|16.68|
+|h3-ncnn-vulkan `feb6a45` rough-mode 0|18.31|
+|h3-ncnn-vulkan `feb6a45` rough-mode 1|17.79|
+|h3-ncnn-vulkan `feb6a45` rough-mode 2|16.73|
+|h3-ncnn-vulkan `feb6a45` rough-mode 3|14.37|
 
-The h3-ncnn-vulkan timings use the 50-point schedule, a 14 GiB RAM limit with swap disabled, and VRAM budgets of 15,872 MiB on RX 9060 XT and 11,776 MiB on RTX 3060. FL2VA timings are the mean of the third and fourth DiT forwards.
+The h3-ncnn-vulkan timings use the 50-point schedule, a 14 GiB RAM limit with swap disabled, and VRAM budgets of 15,872 MiB on RX 9060 XT and 11,776 MiB on RTX 3060. FL2VA timings are the mean of the third and fourth DiT forwards. The RX 9060 XT entries average two runs. The RTX 3060 entry uses the second DiT forward from the second benchmark run. Across four runs, that forward took 76.06 to 120.11 s.
 
 ## Download
 
