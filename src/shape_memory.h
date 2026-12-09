@@ -59,6 +59,13 @@ struct GemmTile
     bool scaled_fp16 = false;
 };
 
+enum class BufferKind
+{
+    Storage,
+    Transfer,
+    HostWeight
+};
+
 struct AllocationLayout
 {
     bool gpu = false;
@@ -79,6 +86,7 @@ struct AllocationLayout
     uint64_t max_memory_allocation = 0;
     uint64_t buffer_alignment = 16;
     uint64_t memory_map_alignment = 16;
+    uint64_t weight_buffer_alignment = 16;
     uint64_t memory_requirement_alignment = 16;
     bool winograd23 = true;
     bool winograd43 = true;
@@ -86,9 +94,9 @@ struct AllocationLayout
     bool gemm_scaled_fp16 = false;
     std::function<FfnWeightLayout(int, int, int, bool, bool)> ffn_weight_layout;
     // Queries VkMemoryRequirements without allocating/binding device memory.
-    // The bool distinguishes transfer-only staging from storage buffers.
-    std::function<uint64_t(std::string&, uint64_t, bool)> memory_requirement;
-    uint64_t allocation_bytes(std::string& error, uint64_t size, bool staging = false) const;
+    std::function<uint64_t(std::string&, uint64_t, BufferKind)> memory_requirement;
+    uint64_t buffer_memory_bytes(std::string& error, uint64_t size, BufferKind kind) const;
+    uint64_t allocation_bytes(std::string& error, uint64_t size, BufferKind kind = BufferKind::Storage) const;
 };
 uint64_t count_unscaled_gemm_rows(const void* weights, uint32_t tag, uint64_t rows, uint64_t k, bool transposed);
 void inspect_gemm_weights(std::string& error, const std::string& path, MemoryGraph& graph,

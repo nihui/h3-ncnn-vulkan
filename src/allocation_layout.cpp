@@ -71,6 +71,7 @@ AllocationLayout query_allocation_layout(const ncnn::VulkanDevice* device, bool 
     result.max_memory_allocation = info.max_memory_allocation_size();
     result.discrete = info.type() == 0;
     result.buffer_alignment = info.buffer_offset_alignment();
+    result.weight_buffer_alignment = std::max({ uint64_t(4), result.buffer_alignment, uint64_t(info.non_coherent_atom_size()) });
     if (info.type() == 1)
     {
         result.buffer_alignment
@@ -79,8 +80,11 @@ AllocationLayout query_allocation_layout(const ncnn::VulkanDevice* device, bool 
             = std::lcm(result.buffer_alignment, static_cast<uint64_t>(info.non_coherent_atom_size()));
     }
     if (info.support_VK_KHR_robustness2() || info.support_VK_EXT_robustness2())
-        result.buffer_alignment = std::lcm(result.buffer_alignment,
-            static_cast<uint64_t>(info.queryRobustness2Properties().robustStorageBufferAccessSizeAlignment));
+    {
+        const uint64_t alignment = info.queryRobustness2Properties().robustStorageBufferAccessSizeAlignment;
+        result.buffer_alignment = std::lcm(result.buffer_alignment, alignment);
+        result.weight_buffer_alignment = std::max(result.weight_buffer_alignment, alignment);
+    }
     result.memory_map_alignment = std::max<uint64_t>(info.memory_map_alignment(), info.non_coherent_atom_size());
     const uint32_t reduction = VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT;
     result.subgroup_reductions = info.subgroup_size() >= 4 && info.subgroup_size() <= 128
@@ -160,11 +164,10 @@ AllocationLayout query_allocation_layout(const ncnn::VulkanDevice* device, bool 
         }
         return {static_cast<uint64_t>(m * sm * wm), static_cast<uint64_t>(n * sn * wn), static_cast<uint64_t>(k), emulate};
     };
-    auto cache = std::make_shared<std::map<std::pair<uint64_t, bool>, uint64_t>>();
-    result.memory_requirement
-        = [device, cache](std::string& resource_error, uint64_t bytes, bool staging) -> uint64_t
+    auto cache = std::make_shared<std::map<std::pair<uint64_t, BufferKind>, uint64_t>>();
+    result.memory_requirement = [device, cache](std::string& resource_error, uint64_t bytes, BufferKind kind) -> uint64_t
     {
-        const auto key = std::make_pair(bytes, staging);
+        const auto key = std::make_pair(bytes, kind);
         auto known = cache->find(key);
         if (known != cache->end())
             return known->second;
@@ -172,9 +175,16 @@ AllocationLayout query_allocation_layout(const ncnn::VulkanDevice* device, bool 
         buffer_info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
         buffer_info.size = bytes;
         buffer_info.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-        if (!staging)
+        if (kind != BufferKind::Transfer)
             buffer_info.usage |= VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
         buffer_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        const uint32_t families[] = { device->info.compute_queue_family_index(), device->info.transfer_queue_family_index() };
+        if (kind == BufferKind::HostWeight && families[0] != families[1])
+        {
+            buffer_info.sharingMode = VK_SHARING_MODE_CONCURRENT;
+            buffer_info.queueFamilyIndexCount = 2;
+            buffer_info.pQueueFamilyIndices = families;
+        }
         VkBuffer buffer = VK_NULL_HANDLE;
         if (ncnn::vkCreateBuffer(device->vkdevice(), &buffer_info, nullptr, &buffer) != VK_SUCCESS)
         {

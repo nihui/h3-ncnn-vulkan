@@ -40,6 +40,9 @@ public:
     void set_memory_plan(MemoryPlan plan);
 
 private:
+    std::unique_ptr<ncnn::Net> load(std::string& error, Component component, const StageMemory& plan,
+        const std::string& disk_directory);
+
     std::string directory_;
     int gpu_;
     const Lora* lora_ = nullptr;

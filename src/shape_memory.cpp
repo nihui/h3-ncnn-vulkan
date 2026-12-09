@@ -2462,15 +2462,20 @@ void inspect_gemm_weights(std::string& error, const std::string& path, MemoryGra
     }
 }
 
-uint64_t AllocationLayout::allocation_bytes(std::string& error, uint64_t size, bool staging) const
+uint64_t AllocationLayout::buffer_memory_bytes(std::string& error, uint64_t size, BufferKind kind) const
+{
+    return memory_requirement ? memory_requirement(error, size, kind)
+                              : aligned_memory_bytes(error, size, memory_requirement_alignment);
+}
+
+uint64_t AllocationLayout::allocation_bytes(std::string& error, uint64_t size, BufferKind kind) const
 {
     if (max_buffer_size && size > max_buffer_size)
     {
         error = "planned buffer exceeds device maxBufferSize";
         return {};
     }
-    const uint64_t bytes = memory_requirement ? memory_requirement(error, size, staging)
-                                             : aligned_memory_bytes(error, size, memory_requirement_alignment);
+    const uint64_t bytes = buffer_memory_bytes(error, size, kind);
     if (max_memory_allocation && bytes > max_memory_allocation)
     {
         error = "planned allocation exceeds device maxMemoryAllocationSize";
@@ -2877,14 +2882,16 @@ namespace
 class ResidentTier
 {
 public:
-    ResidentTier(uint64_t limit, const AllocationLayout& layout)
+    ResidentTier(uint64_t limit, const AllocationLayout& layout, bool host)
         : limit_(limit)
         , layout_(layout)
+        , host_(host)
     {
     }
     bool allocate(std::string& error, uint64_t bytes)
     {
-        bytes = aligned_memory_bytes(error, bytes, layout_.buffer_alignment);
+        const uint64_t alignment = layout_.gpu ? layout_.weight_buffer_alignment : layout_.buffer_alignment;
+        bytes = aligned_memory_bytes(error, bytes, alignment);
         if (!error.empty())
             return {};
 
@@ -2895,33 +2902,31 @@ public:
         }
         if (allocated_ >= limit_ || bytes > limit_ - allocated_)
             return false;
-        const uint64_t remaining = limit_ - allocated_;
+        uint64_t remaining = limit_ - allocated_;
+        if (layout_.max_buffer_size)
+            remaining = std::min(remaining, layout_.max_buffer_size);
+        if (layout_.max_memory_allocation)
+            remaining = std::min(remaining, layout_.max_memory_allocation);
+        remaining = remaining / alignment * alignment;
         uint64_t capacity = std::min(std::max(bytes, 8 * MiB), remaining);
-        uint64_t physical = layout_.allocation_bytes(error, capacity);
-        if (!error.empty())
-            return {};
-
-        if (physical > remaining)
+        const auto kind = host_ ? BufferKind::HostWeight : BufferKind::Storage;
+        while (capacity && capacity >= bytes)
         {
-            const uint64_t excess = physical - remaining;
-            if (excess >= capacity)
-                return false;
-            capacity -= excess;
-            capacity = capacity / layout_.buffer_alignment * layout_.buffer_alignment;
-            if (capacity < bytes)
-                return false;
-            physical = layout_.allocation_bytes(error, capacity);
+            const uint64_t physical = layout_.buffer_memory_bytes(error, capacity, kind);
             if (!error.empty())
-                return {};
+                return false;
+            if (physical <= remaining)
+            {
+                allocated_ += physical;
+                free_ = capacity - bytes;
+                return true;
+            }
+            const uint64_t shrink = aligned_memory_bytes(error, physical - remaining, alignment);
+            if (!error.empty() || shrink >= capacity)
+                break;
+            capacity -= shrink;
         }
-        if (physical > remaining)
-            return false;
-        allocated_ = add(error, allocated_, physical);
-        if (!error.empty())
-            return {};
-
-        free_ = capacity - bytes;
-        return true;
+        return false;
     }
     uint64_t allocated() const
     {
@@ -2931,6 +2936,7 @@ public:
 private:
     uint64_t limit_, allocated_ = 0, free_ = 0;
     const AllocationLayout& layout_;
+    const bool host_;
 };
 struct StreamRange
 {
@@ -3028,7 +3034,7 @@ WeightMemoryUsage plan_weight_memory(std::string& error, const std::vector<Weigh
     uint64_t host_limit, bool fully_resident)
 {
     WeightMemoryUsage result;
-    ResidentTier device(device_limit, layout), host(host_limit, layout);
+    ResidentTier device(device_limit, layout, false), host(host_limit, layout, true);
     AllocationPool resident(error, 8 * MiB, layout);
     std::map<std::string, const WeightAllocation*> by_name;
     uint64_t upload_payload = 0, upload_memory = 0;
@@ -3073,7 +3079,7 @@ WeightMemoryUsage plan_weight_memory(std::string& error, const std::vector<Weigh
                     if (!error.empty())
                         return {};
 
-                    upload_memory = add(error, upload_memory, layout.allocation_bytes(error, bytes, true));
+                    upload_memory = add(error, upload_memory, layout.allocation_bytes(error, bytes, BufferKind::Transfer));
                     if (!error.empty())
                         return {};
 
@@ -3087,7 +3093,7 @@ WeightMemoryUsage plan_weight_memory(std::string& error, const std::vector<Weigh
                 if (!error.empty())
                     return {};
 
-                upload_memory = add(error, upload_memory, layout.allocation_bytes(error, bytes, true));
+                upload_memory = add(error, upload_memory, layout.allocation_bytes(error, bytes, BufferKind::Transfer));
                 if (!error.empty())
                     return {};
 
@@ -3097,6 +3103,8 @@ WeightMemoryUsage plan_weight_memory(std::string& error, const std::vector<Weigh
                 location = 1;
             else
                 result.disk_payload = add(error, result.disk_payload, aligned_memory_bytes(error, bytes, layout.buffer_alignment));
+            if (!error.empty())
+                return {};
             placements.push_back(location);
             result.loading_host_visible_peak = std::max(result.loading_host_visible_peak, host.allocated() + upload_memory);
             if (group.prepared_bf16)
@@ -3202,7 +3210,7 @@ WeightMemoryUsage plan_weight_memory(std::string& error, const std::vector<Weigh
                     if (checked_at(error, placements, i) == 3)
                     {
                         source = add(error, source, bytes);
-                        staging = add(error, staging, layout.allocation_bytes(error, bytes, true));
+                        staging = add(error, staging, layout.allocation_bytes(error, bytes, BufferKind::Transfer));
                         if (!error.empty())
                             return {};
                     }

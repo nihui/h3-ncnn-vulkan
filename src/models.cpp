@@ -13,6 +13,7 @@
 #include <layer.h>
 #include <net.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <thread>
@@ -132,9 +133,19 @@ ncnn::Net* H3ModelSet::prepare(std::string& error, Component component)
         return net_.get();
     release();
 
-    const bool bf16 = model_bf16(component);
     auto plan = memory_plan_.stages[static_cast<size_t>(component)].selected;
     MemorySnapshot available;
+    const auto replan = [&]()
+    {
+        query_weight_disk(available);
+        plan = replan_stage(error, memory_plan_, component, device(), available);
+        if (!error.empty())
+            return false;
+        std::fprintf(stderr, "replanned %s weights (VRAM %llu, RAM %llu, disk %llu MiB)\n",
+            component_name(component), (unsigned long long)(plan.vram_weights / kMiB),
+            (unsigned long long)(plan.host_weights / kMiB), (unsigned long long)(plan.disk_weights / kMiB));
+        return true;
+    };
     if (plan.vram)
     {
         available = query_memory(error, device());
@@ -149,18 +160,60 @@ ncnn::Net* H3ModelSet::prepare(std::string& error, Component component)
             if (!error.empty())
                 return nullptr;
         }
-        if (plan.disk_weights || !stage_memory_fits(memory_plan_, component, available))
+        if (plan.disk_weights)
             query_weight_disk(available);
-        if (!stage_memory_fits(memory_plan_, component, available))
+
+        if (!stage_memory_fits(memory_plan_, component, available) && !replan())
+            return nullptr;
+    }
+
+    for (int attempt = 0; ; attempt++)
+    {
+        auto net = load(error, component, plan, available.disk_directory);
+        if (!net)
+            return nullptr;
+
+        const auto after_upload = plan.vram ? query_memory(error, device()) : MemorySnapshot {};
+        if (!error.empty())
+            return nullptr;
+        if (!plan.vram || check_stage_workspace(error, memory_plan_, component, plan, after_upload))
         {
-            plan = replan_stage(error, memory_plan_, component, device(), available);
+            loaded_ = component;
+            net_ = std::move(net);
+            return net_.get();
+        }
+        if (attempt || !plan.vram_weights || after_upload.vram_available >= plan.vram_workspace)
+            return nullptr;
+
+        // Preserve the live heap limit while recomputing weight placement and workspace.
+        const uint64_t peak = after_upload.device_usage + plan.vram_workspace;
+        const uint64_t deficit = after_upload.device_budget
+            ? peak - std::min(peak, after_upload.device_budget)
+            : plan.vram_workspace - after_upload.vram_available;
+        const uint64_t forward = plan.vram_weights + plan.vram_workspace;
+        const uint64_t vram = forward - std::min(forward, deficit);
+        net.reset();
+        error.clear();
+        available = query_memory(error, device());
+        if (!error.empty())
+            return nullptr;
+        if (available.vram_available < vram)
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(500));
+            available = query_memory(error, device());
             if (!error.empty())
                 return nullptr;
-            std::fprintf(stderr, "replanned %s weights (VRAM %llu, RAM %llu, disk %llu MiB)\n",
-                component_name(component), (unsigned long long)(plan.vram_weights / kMiB),
-                (unsigned long long)(plan.host_weights / kMiB), (unsigned long long)(plan.disk_weights / kMiB));
         }
+        available.vram_available = std::min(available.vram_available, vram);
+        if (!replan())
+            return nullptr;
     }
+}
+
+std::unique_ptr<ncnn::Net> H3ModelSet::load(std::string& error, Component component, const StageMemory& plan,
+    const std::string& disk_directory)
+{
+    const bool bf16 = model_bf16(component);
     const std::string path = directory_ + "/" + model_path(component);
     std::fprintf(stderr, "loading %s\n", model_path(component));
     auto net = std::make_unique<ncnn::Net>();
@@ -185,7 +238,7 @@ ncnn::Net* H3ModelSet::prepare(std::string& error, Component component)
         net->opt.weight_device_memory_limit = static_cast<size_t>(plan.vram_weight_limit);
         net->opt.weight_host_memory_limit = static_cast<size_t>(plan.host_weight_limit);
         if (plan.disk_weights)
-            net->set_weight_file_directory(available.disk_directory.c_str());
+            net->set_weight_file_directory(disk_directory.c_str());
     }
     const bool transformer = component == Component::TransformerCore || component == Component::ReferenceTransformerCore;
     const bool rough = cache_ && transformer;
@@ -246,16 +299,7 @@ ncnn::Net* H3ModelSet::prepare(std::string& error, Component component)
         return nullptr;
     }
 
-    if (plan.vram)
-    {
-        const auto available = query_memory(error, device());
-        if (!error.empty() || !check_stage_workspace(error, memory_plan_, component, plan, available))
-            return nullptr;
-    }
-
-    loaded_ = component;
-    net_ = std::move(net);
-    return net_.get();
+    return net;
 }
 
 void H3ModelSet::release()
