@@ -62,8 +62,7 @@ struct GemmTile
 enum class BufferKind
 {
     Storage,
-    Transfer,
-    HostWeight
+    Transfer
 };
 
 struct AllocationLayout

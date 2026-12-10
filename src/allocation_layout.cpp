@@ -71,7 +71,6 @@ AllocationLayout query_allocation_layout(const ncnn::VulkanDevice* device, bool 
     result.max_memory_allocation = info.max_memory_allocation_size();
     result.discrete = info.type() == 0;
     result.buffer_alignment = info.buffer_offset_alignment();
-    result.weight_buffer_alignment = std::max({ uint64_t(4), result.buffer_alignment, uint64_t(info.non_coherent_atom_size()) });
     if (info.type() == 1)
     {
         result.buffer_alignment
@@ -83,8 +82,9 @@ AllocationLayout query_allocation_layout(const ncnn::VulkanDevice* device, bool 
     {
         const uint64_t alignment = info.queryRobustness2Properties().robustStorageBufferAccessSizeAlignment;
         result.buffer_alignment = std::lcm(result.buffer_alignment, alignment);
-        result.weight_buffer_alignment = std::max(result.weight_buffer_alignment, alignment);
     }
+    result.weight_buffer_alignment = std::lcm(std::lcm(result.buffer_alignment, uint64_t(4)),
+        uint64_t(info.non_coherent_atom_size()));
     result.memory_map_alignment = std::max<uint64_t>(info.memory_map_alignment(), info.non_coherent_atom_size());
     const uint32_t reduction = VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT;
     result.subgroup_reductions = info.subgroup_size() >= 4 && info.subgroup_size() <= 128
@@ -178,13 +178,6 @@ AllocationLayout query_allocation_layout(const ncnn::VulkanDevice* device, bool 
         if (kind != BufferKind::Transfer)
             buffer_info.usage |= VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
         buffer_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-        const uint32_t families[] = { device->info.compute_queue_family_index(), device->info.transfer_queue_family_index() };
-        if (kind == BufferKind::HostWeight && families[0] != families[1])
-        {
-            buffer_info.sharingMode = VK_SHARING_MODE_CONCURRENT;
-            buffer_info.queueFamilyIndexCount = 2;
-            buffer_info.pQueueFamilyIndices = families;
-        }
         VkBuffer buffer = VK_NULL_HANDLE;
         if (ncnn::vkCreateBuffer(device->vkdevice(), &buffer_info, nullptr, &buffer) != VK_SUCCESS)
         {

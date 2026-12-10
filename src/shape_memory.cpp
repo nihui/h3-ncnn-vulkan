@@ -2882,10 +2882,9 @@ namespace
 class ResidentTier
 {
 public:
-    ResidentTier(uint64_t limit, const AllocationLayout& layout, bool host)
+    ResidentTier(uint64_t limit, const AllocationLayout& layout)
         : limit_(limit)
         , layout_(layout)
-        , host_(host)
     {
     }
     bool allocate(std::string& error, uint64_t bytes)
@@ -2909,10 +2908,9 @@ public:
             remaining = std::min(remaining, layout_.max_memory_allocation);
         remaining = remaining / alignment * alignment;
         uint64_t capacity = std::min(std::max(bytes, 8 * MiB), remaining);
-        const auto kind = host_ ? BufferKind::HostWeight : BufferKind::Storage;
         while (capacity && capacity >= bytes)
         {
-            const uint64_t physical = layout_.buffer_memory_bytes(error, capacity, kind);
+            const uint64_t physical = layout_.buffer_memory_bytes(error, capacity, BufferKind::Storage);
             if (!error.empty())
                 return false;
             if (physical <= remaining)
@@ -2936,7 +2934,6 @@ public:
 private:
     uint64_t limit_, allocated_ = 0, free_ = 0;
     const AllocationLayout& layout_;
-    const bool host_;
 };
 struct StreamRange
 {
@@ -3034,8 +3031,11 @@ WeightMemoryUsage plan_weight_memory(std::string& error, const std::vector<Weigh
     uint64_t host_limit, bool fully_resident)
 {
     WeightMemoryUsage result;
-    ResidentTier device(device_limit, layout, false), host(host_limit, layout, true);
-    AllocationPool resident(error, 8 * MiB, layout);
+    ResidentTier device(device_limit, layout), host(host_limit, layout);
+    auto weight_layout = layout;
+    if (layout.gpu)
+        weight_layout.buffer_alignment = layout.weight_buffer_alignment;
+    AllocationPool resident(error, 8 * MiB, weight_layout);
     std::map<std::string, const WeightAllocation*> by_name;
     uint64_t upload_payload = 0, upload_memory = 0;
     for (const auto& group : weights)
