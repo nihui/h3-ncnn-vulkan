@@ -29,7 +29,7 @@ h3-ncnn-vulkan uses [ncnn project](https://github.com/Tencent/ncnn) as the unive
 - **Stereo audio** generation
 - Intermediate keyframes for longer videos
 - **LoRA** adapters, portable modulation banks and optional rough modes
-- Lossy **WebM** and lossless **Matroska** output
+- Lossy **WebM**, lossless **Matroska** and Windows-only Media Foundation **MP4** output
 
 </td>
 </tr>
@@ -326,7 +326,7 @@ Usage: h3-ncnn-vulkan [options]
 
   -h                 show this help
   -p TEXT            prompt (one for the video or one per FL2VA segment)
-  -o PATH            lossy .webm or lossless .mkv (default: output.webm)
+  -o PATH            lossy .webm, lossless .mkv or Windows .mp4 (default: output.webm)
   -i PATH            FL2VA keyframe or Ref2VA image reference (repeat in order)
   -s WIDTH,HEIGHT    output dimensions, multiples of 32
   -f N               frames at 24 fps, rounded up (repeat per FL2VA segment)
@@ -349,6 +349,9 @@ Usage: h3-ncnn-vulkan [options]
   --ram-budget MiB                  process RAM budget (0=auto, default)
   --vram-budget MiB                 Vulkan memory budget (0=auto, default)
   --estimate-memory                 calculate the memory plan without running inference
+  --msmf-bitrate N                  MSMF video bitrate in bps (default: 4000000)
+  --msmf-codec auto|h264|h265       MSMF output codec (default: auto, H.265 first)
+  --msmf-encoder auto|software|hardware  MSMF encoder choice (default: auto)
 ```
 
 - Use `-s WIDTH,HEIGHT` to set the output dimensions. Each side is a multiple of 32 from 32 to 4096 pixels. The default is 124 frames at 24 fps. The VAE rounds the frame count up to `17 * n + 5`, with supported output lengths of 22 to 345 frames per segment.
@@ -362,6 +365,14 @@ Usage: h3-ncnn-vulkan [options]
 | --- | --- | --- |
 | `.webm` | VP9 4:2:0 | Opus, 48 kHz |
 | `.mkv` | Lossless VP9 RGB 4:4:4 | FP32 PCM, 32 kHz |
+| `.mp4` (Windows only) | H.265 when available, otherwise H.264 | AAC-LC, 48 kHz |
+
+MSMF tries H.265 hardware, H.264 hardware, H.265 software and H.264 software in that order. Use `--msmf-codec` and `--msmf-encoder` to force a codec or encoder class.
+
+```shell
+h3-ncnn-vulkan -p "A red ceramic teapot slowly rotates on a pale oak table in daylight." \
+    -s 384,256 -f 124 -o teapot.mp4
+```
 
 ## Build from Source
 
@@ -386,6 +397,17 @@ The build requires a C/C++ compiler, CMake, Git, Ninja, Make, NASM, diffutils, P
 On Windows, use MSYS2 UCRT64 with GCC, CMake, Ninja, Make, NASM, diffutils and Perl for the bundled build. On macOS, pass `-DVulkan_LIBRARY=/path/to/libMoltenVK.a` to link MoltenVK.
 
 Use `-DUSE_SYSTEM_NCNN=ON` for an installed ncnn with Vulkan and batch support. Select system image libraries with `USE_SYSTEM_JPEG`, `USE_SYSTEM_PNG`, `USE_SYSTEM_WEBP` or `USE_SYSTEM_ZLIB`. System PNG uses system zlib. For prebuilt static codecs, set `H3_MEDIA_PREFIX` to the installation prefix.
+
+### Windows MSMF writer test
+
+With `BUILD_TESTING=ON` (the CMake default), Windows builds include `h3-msmf-writer-test`. The test feeds H3-compatible 384x256 interleaved RGB frames and 32 kHz stereo FP32 audio into the MP4 writer, checks H.264/H.265 plus AAC output, validates the movie duration, and exercises a two-clip joined timeline.
+
+```shell
+cmake --build build --target h3-msmf-writer-test
+ctest --test-dir build -R msmf_writer --output-on-failure
+```
+
+Run the test executable from the repository root with `--keep` to retain the generated MP4 files under `results/msmf-test/` for playback inspection.
 
 ## Sample Videos
 

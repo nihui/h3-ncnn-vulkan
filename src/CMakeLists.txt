@@ -1,5 +1,6 @@
 cmake_minimum_required(VERSION 3.18)
 project(h3-ncnn-vulkan LANGUAGES C CXX)
+include(CTest)
 
 include(GNUInstallDirs)
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}")
@@ -32,6 +33,7 @@ add_executable(h3-ncnn-vulkan
     video_io.cpp
     webm_video.cpp
     matroska_input.cpp
+    audio_resample.cpp
     audio_io.cpp
     scheduler.cpp
     attention_layout.cpp
@@ -44,6 +46,9 @@ add_executable(h3-ncnn-vulkan
     audio_vae.cpp
     reference_input.cpp
     pipeline.cpp)
+if(WIN32)
+    target_sources(h3-ncnn-vulkan PRIVATE mf_sink_writer.cpp)
+endif()
 # Embed the GLSL sources so installed binaries can compile for the selected device.
 foreach(shader h3ffn h3ffn_sg h3ffn_cm h3ffn_cm_packed_a h3ffn_bf16s_cm h3ffn_convert_fp16 h3ffn_pack_bf16
         h3attention h3attention_sg h3attention_cm h3attention_cm_pack1 h3attention_bf16s_cm_pack1
@@ -110,7 +115,19 @@ find_package(Threads REQUIRED)
 target_link_libraries(h3-ncnn-vulkan PRIVATE ncnn ${DEPS_CODEC_LIBRARIES} Threads::Threads)
 
 if(WIN32)
-    target_link_libraries(h3-ncnn-vulkan PRIVATE psapi)
+    target_link_libraries(h3-ncnn-vulkan PRIVATE psapi mfplat mf mfreadwrite mfuuid ole32 d3d11)
+endif()
+
+if(WIN32 AND BUILD_TESTING)
+    add_executable(h3-msmf-writer-test
+        tests/msmf_writer_test.cpp
+        mf_sink_writer.cpp
+        audio_resample.cpp)
+    target_include_directories(h3-msmf-writer-test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+    target_compile_features(h3-msmf-writer-test PRIVATE cxx_std_17)
+    target_compile_options(h3-msmf-writer-test PRIVATE ${h3_cxx_options})
+    target_link_libraries(h3-msmf-writer-test PRIVATE ncnn mfplat mf mfreadwrite mfuuid ole32 d3d11 Threads::Threads)
+    add_test(NAME msmf_writer COMMAND h3-msmf-writer-test)
 endif()
 
 install(TARGETS h3-ncnn-vulkan RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})

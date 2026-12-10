@@ -572,7 +572,8 @@ bool generate(std::string& error, const RuntimeConfig& config, const GenerateReq
     }
 
     MediaWriter muxer;
-    if (!video_ok(muxer.open(request.output, width, height, (int)total_frames), error))
+    const h3::MediaWriterOptions media_options {request.msmf_bitrate, request.msmf_codec, request.msmf_encoder};
+    if (!video_ok(muxer.open(request.output, width, height, (int)total_frames, media_options), error))
         return false;
     for (size_t i = 0; i < count; i++)
     {

@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "video_io.h"
 #include "h3_config.h"
+#if defined(_WIN32)
+#include "mf_sink_writer.h"
+#endif
 #include "matroska_input.h"
 #include "runtime.h"
 #include "vpx_video.h"
@@ -107,6 +110,8 @@ VideoFormat video_output_format(const std::string& path)
         return VideoFormat::WebM;
     if (ext == ".mkv")
         return VideoFormat::Matroska;
+    if (ext == ".mp4")
+        return VideoFormat::MP4;
     return VideoFormat::Unknown;
 }
 
@@ -117,7 +122,11 @@ const char* video_error_message(int status)
     case VideoOk:
         return "success";
     case VideoUnsupportedFormat:
-        return "output must end in .webm for lossy or .mkv for lossless video";
+#if defined(_WIN32)
+        return "output must end in .webm, .mkv or .mp4";
+#else
+        return "output must end in .webm or .mkv";
+#endif
     case VideoInvalidDimensions:
         return "invalid video output dimensions or frame count";
     case VideoInvalidAudio:
@@ -133,11 +142,13 @@ const char* video_error_message(int status)
     case VideoFileError:
         return "cannot create, write or publish the video file";
     case VideoEncodingFailed:
-        return "VP9 encoding failed";
+        return "video encoding failed";
     case VideoAudioEncodingFailed:
-        return "Opus encoding failed";
+        return "audio encoding failed";
     case VideoMuxingFailed:
         return "cannot write the video container";
+    case VideoEncoderUnavailable:
+        return "MSMF video encoder unavailable on this system";
     default:
         return "video output failed";
     }
@@ -146,11 +157,30 @@ const char* video_error_message(int status)
 MediaWriter::MediaWriter() = default;
 MediaWriter::~MediaWriter() = default;
 
-int MediaWriter::open(const std::string& path, int width, int height, int frames)
+int MediaWriter::open(const std::string& path, int width, int height, int frames, const MediaWriterOptions& options)
 {
+    writer_.reset();
+#if defined(_WIN32)
+    mp4_writer_.reset();
+#endif
     const auto format = video_output_format(path);
     if (format == VideoFormat::Unknown)
         return VideoUnsupportedFormat;
+    if (format == VideoFormat::MP4)
+    {
+#if defined(_WIN32)
+        std::unique_ptr<Mp4VideoWriter> mp4(new (std::nothrow) Mp4VideoWriter);
+        if (!mp4)
+            return VideoAllocationFailed;
+        const int status = mp4->open(std::filesystem::u8path(path), width, height, frames,
+            options.bitrate, options.codec, options.encoder);
+        if (status == VideoOk)
+            mp4_writer_ = std::move(mp4);
+        return status;
+#else
+        return VideoUnsupportedFormat;
+#endif
+    }
     std::unique_ptr<WebmVideoWriter> writer(new (std::nothrow) WebmVideoWriter);
     if (!writer)
         return VideoAllocationFailed;
@@ -163,13 +193,28 @@ int MediaWriter::open(const std::string& path, int width, int height, int frames
 
 int MediaWriter::append_audio(const std::array<ncnn::Mat, 2>& audio, int clip_frames)
 {
+#if defined(_WIN32)
+    if (mp4_writer_)
+        return mp4_writer_->append_audio(audio, clip_frames);
+#endif
     return writer_ ? writer_->append_audio(audio, clip_frames) : VideoClosed;
 }
 
 int MediaWriter::write_video(const ncnn::Mat& rgb)
 {
     if (!writer_)
+    {
+#if defined(_WIN32)
+        if (mp4_writer_)
+        {
+            const int mp4_status = mp4_writer_->write_video(rgb);
+            if (mp4_status != VideoOk && mp4_status != VideoInvalidFrame)
+                mp4_writer_.reset();
+            return mp4_status;
+        }
+#endif
         return VideoClosed;
+    }
     const int status = writer_->write_video(rgb);
     if (status != VideoOk && status != VideoInvalidFrame)
         writer_.reset();
@@ -179,7 +224,18 @@ int MediaWriter::write_video(const ncnn::Mat& rgb)
 int MediaWriter::finish()
 {
     if (!writer_)
+    {
+#if defined(_WIN32)
+        if (mp4_writer_)
+        {
+            const int mp4_status = mp4_writer_->finish();
+            if (mp4_status != VideoIncomplete)
+                mp4_writer_.reset();
+            return mp4_status;
+        }
+#endif
         return VideoClosed;
+    }
     const int status = writer_->finish();
     if (status != VideoIncomplete)
         writer_.reset();
