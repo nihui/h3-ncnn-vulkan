@@ -200,10 +200,15 @@ uvec4 load_v(uint head, uint row, uint col)
 }
 #endif
 
-// assert N == K
-
 const uint Nd8 = N / 8;
 const uint Kd8 = K / 8;
+
+#if H3_ATTENTION_PACK_PROBABILITIES
+const uint P_TILES_K = (UNROLL_P_N * N + K - 1) / K;
+shared uvec4 tmp_p[UNROLL_WG_M * UNROLL_SG_M * M * P_TILES_K * Kd8];
+#else
+const uint P_TILES_K = UNROLL_P_N;
+#endif
 
 const uint QK_TILES_N = UNROLL_QK * UNROLL_P_N;
 
@@ -211,7 +216,7 @@ shared uvec4 tmp_q[UNROLL_WG_M * UNROLL_SG_M * M * Kd8];
 shared uvec4 tmp_k[QK_TILES_N * N * Kd8];
 #define tmp_v tmp_k
 
-#if !coopmat_reductions || !coopmat_conversions
+#if H3_ATTENTION_PACK_PROBABILITIES || !coopmat_reductions || !coopmat_conversions
 shared float tmp_s[UNROLL_WG_M * UNROLL_SG_M * UNROLL_P_N * M * N];
 #endif
 shared float tmp_o[UNROLL_WG_M * UNROLL_SG_M * M * N];
@@ -220,6 +225,34 @@ shared float tmp_o[UNROLL_WG_M * UNROLL_SG_M * M * N];
 // row statistics
 shared float smem_row_sum[UNROLL_WG_M * UNROLL_SG_M * M];
 shared float smem_correction[UNROLL_WG_M * UNROLL_SG_M * M];
+#endif
+
+#if H3_ATTENTION_PACK_PROBABILITIES
+// pack the softmax tiles into the reduction width used by PV
+void pack_probabilities(uint tiles, uint sgi, uint si)
+{
+    const uint blocks = (tiles * N + K - 1) / K;
+    subgroupBarrier();
+    [[unroll]] for (uint zm = 0; zm < UNROLL_SG_M; zm++)
+    {
+        [[unroll]] for (uint idx = si; idx < blocks * M * Kd8; idx += subgroup_size)
+        {
+            const uint block = idx / (M * Kd8);
+            const uint row = idx / Kd8 % M;
+            const uint key = block * K + idx % Kd8 * 8;
+            uvec4 packed = uvec4(0);
+            if (key < tiles * N)
+            {
+                const uint offset = (((sgi * UNROLL_SG_M + zm) * tiles + key / N) * M + row) * N + key % N;
+                const vec4 a = vec4(tmp_s[offset], tmp_s[offset + 1], tmp_s[offset + 2], tmp_s[offset + 3]) * probability_scale;
+                const vec4 b = vec4(tmp_s[offset + 4], tmp_s[offset + 5], tmp_s[offset + 6], tmp_s[offset + 7]) * probability_scale;
+                packed = uvec4(packHalf2x16(a.xy), packHalf2x16(a.zw), packHalf2x16(b.xy), packHalf2x16(b.zw));
+            }
+            tmp_p[(sgi * UNROLL_SG_M + zm) * P_TILES_K * M * Kd8 + idx] = packed;
+        }
+    }
+    subgroupBarrier();
+}
 #endif
 
 float reduceN_max(float val, uint n)
@@ -911,6 +944,28 @@ void main()
         rescale_output(om, sgi);
 #endif
 
+#if H3_ATTENTION_PACK_PROBABILITIES
+#if coopmat_reductions
+        [[unroll]] for (uint zm = 0; zm < UNROLL_SG_M; zm++)
+        {
+            [[unroll]] for (uint zp = 0; zp < UNROLL_P_N; zp++)
+            {
+                coopMatStore(qkm[zm][zp], tmp_s, ((sgi * UNROLL_SG_M + zm) * UNROLL_P_N + zp) * M * N, N,
+                    gl_CooperativeMatrixLayoutRowMajor);
+            }
+        }
+#endif
+        pack_probabilities(UNROLL_P_N, sgi, si);
+        MAT_A pm[UNROLL_SG_M][P_TILES_K];
+        [[unroll]] for (uint zm = 0; zm < UNROLL_SG_M; zm++)
+        {
+            [[unroll]] for (uint zp = 0; zp < P_TILES_K; zp++)
+            {
+                coopMatLoad(pm[zm][zp], tmp_p, ((sgi * UNROLL_SG_M + zm) * P_TILES_K + zp) * M * Kd8,
+                    Kd8 * coopmat_16bit_stride_scale, gl_CooperativeMatrixLayoutRowMajor);
+            }
+        }
+#else
         MAT_A pm[UNROLL_SG_M][UNROLL_P_N];
 
         // convert P from fp32 to fp16
@@ -953,20 +1008,22 @@ void main()
             }
         }
 #endif
+#endif
 
         // O += PV. Prefetch the next V fragment before consuming this one.
-        uvec4 prefetch_v[(UNROLL_P_N * K * Nd8 + local_size - 1) / local_size];
-        [[unroll]] for (uint q = 0; q < (UNROLL_P_N * K * Nd8 + local_size - 1) / local_size; q++)
+        const uint value_end = P_TILES_K * K == UNROLL_P_N * N ? uint(p.dst_seqlen) : min(uint(p.dst_seqlen), (j + UNROLL_P_N) * N);
+        uvec4 prefetch_v[(P_TILES_K * K * Nd8 + local_size - 1) / local_size];
+        [[unroll]] for (uint q = 0; q < (P_TILES_K * K * Nd8 + local_size - 1) / local_size; q++)
         {
             const uint idx = q * local_size + li;
-            if (idx < UNROLL_P_N * K * Nd8)
+            if (idx < P_TILES_K * K * Nd8)
             {
                 const uint gn = j * N + idx / Nd8;
                 const uint gk = idx % Nd8;
 #if H3_SEGMENTED
-                prefetch_v[q] = gn < p.dst_seqlen ? load_v(gz, gn, gk, tile) : uvec4(0);
+                prefetch_v[q] = gn < value_end ? load_v(gz, gn, gk, tile) : uvec4(0);
 #else
-                prefetch_v[q] = gn < p.dst_seqlen ? load_v(gz, gn, gk) : uvec4(0);
+                prefetch_v[q] = gn < value_end ? load_v(gz, gn, gk) : uvec4(0);
 #endif
             }
         }
@@ -975,10 +1032,10 @@ void main()
         {
             barrier();
 
-            [[unroll]] for (uint q = 0; q < (UNROLL_P_N * K * Nd8 + local_size - 1) / local_size; q++)
+            [[unroll]] for (uint q = 0; q < (P_TILES_K * K * Nd8 + local_size - 1) / local_size; q++)
             {
                 const uint idx = q * local_size + li;
-                if (idx < UNROLL_P_N * K * Nd8)
+                if (idx < P_TILES_K * K * Nd8)
                     tmp_v[idx] = prefetch_v[q];
             }
 
@@ -986,17 +1043,17 @@ void main()
 
             if (c + 1 < MAX_OUT_CHUNKS)
             {
-                [[unroll]] for (uint q = 0; q < (UNROLL_P_N * K * Nd8 + local_size - 1) / local_size; q++)
+                [[unroll]] for (uint q = 0; q < (P_TILES_K * K * Nd8 + local_size - 1) / local_size; q++)
                 {
                     const uint idx = q * local_size + li;
-                    if (idx < UNROLL_P_N * K * Nd8)
+                    if (idx < P_TILES_K * K * Nd8)
                     {
                         const uint gn = j * N + idx / Nd8;
                         const uint gk = (c + 1) * Nd8 + idx % Nd8;
 #if H3_SEGMENTED
-                        prefetch_v[q] = gn < p.dst_seqlen ? load_v(gz, gn, gk, tile) : uvec4(0);
+                        prefetch_v[q] = gn < value_end ? load_v(gz, gn, gk, tile) : uvec4(0);
 #else
-                        prefetch_v[q] = gn < p.dst_seqlen ? load_v(gz, gn, gk) : uvec4(0);
+                        prefetch_v[q] = gn < value_end ? load_v(gz, gn, gk) : uvec4(0);
 #endif
                     }
                 }
@@ -1005,7 +1062,7 @@ void main()
             // load V
             MAT_B vm;
 
-            [[unroll]] for (uint zp = 0; zp < UNROLL_P_N; zp++)
+            [[unroll]] for (uint zp = 0; zp < P_TILES_K; zp++)
             {
                 coopMatLoad(vm, tmp_v, zp * K * Nd8, Nd8 * coopmat_16bit_stride_scale,
                     gl_CooperativeMatrixLayoutRowMajor);
@@ -1214,6 +1271,21 @@ void main()
         rescale_output(om, sgi);
 #endif
 
+#if H3_ATTENTION_PACK_PROBABILITIES
+#if coopmat_reductions
+        [[unroll]] for (uint zm = 0; zm < UNROLL_SG_M; zm++)
+        {
+            coopMatStore(qkm[zm], tmp_s, (sgi * UNROLL_SG_M + zm) * M * N, N, gl_CooperativeMatrixLayoutRowMajor);
+        }
+#endif
+        pack_probabilities(1, sgi, si);
+        MAT_A pm[UNROLL_SG_M];
+        [[unroll]] for (uint zm = 0; zm < UNROLL_SG_M; zm++)
+        {
+            coopMatLoad(pm[zm], tmp_p, (sgi * UNROLL_SG_M + zm) * P_TILES_K * M * Kd8,
+                Kd8 * coopmat_16bit_stride_scale, gl_CooperativeMatrixLayoutRowMajor);
+        }
+#else
         MAT_A pm[UNROLL_SG_M];
 
         // convert P from fp32 to fp16
@@ -1249,8 +1321,10 @@ void main()
                 gl_CooperativeMatrixLayoutRowMajor);
         }
 #endif
+#endif
 
         // O += PV. Prefetch the next V fragment before consuming this one.
+        const uint key_end = K == N ? uint(p.dst_seqlen) : min(uint(p.dst_seqlen), (j + 1) * N);
         uvec4 prefetch_v[(K * Nd8 + local_size - 1) / local_size];
         [[unroll]] for (uint q = 0; q < (K * Nd8 + local_size - 1) / local_size; q++)
         {
@@ -1260,9 +1334,9 @@ void main()
                 const uint gn = j * N + idx / Nd8;
                 const uint gk = idx % Nd8;
 #if H3_SEGMENTED
-                prefetch_v[q] = gn < p.dst_seqlen ? load_v(gz, gn, gk, tile) : uvec4(0);
+                prefetch_v[q] = gn < key_end ? load_v(gz, gn, gk, tile) : uvec4(0);
 #else
-                prefetch_v[q] = gn < p.dst_seqlen ? load_v(gz, gn, gk) : uvec4(0);
+                prefetch_v[q] = gn < key_end ? load_v(gz, gn, gk) : uvec4(0);
 #endif
             }
         }
@@ -1290,9 +1364,9 @@ void main()
                         const uint gn = j * N + idx / Nd8;
                         const uint gk = (c + 1) * Nd8 + idx % Nd8;
 #if H3_SEGMENTED
-                        prefetch_v[q] = gn < p.dst_seqlen ? load_v(gz, gn, gk, tile) : uvec4(0);
+                        prefetch_v[q] = gn < key_end ? load_v(gz, gn, gk, tile) : uvec4(0);
 #else
-                        prefetch_v[q] = gn < p.dst_seqlen ? load_v(gz, gn, gk) : uvec4(0);
+                        prefetch_v[q] = gn < key_end ? load_v(gz, gn, gk) : uvec4(0);
 #endif
                     }
                 }

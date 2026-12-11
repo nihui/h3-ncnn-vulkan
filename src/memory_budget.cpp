@@ -927,8 +927,8 @@ MemoryPlan plan_memory(std::string& error, const std::string& model, const ncnn:
             (unsigned long long)(available.vram_available / kMiB));
 
     const auto& info = device->info;
-    const bool scaled_fp16 = !supports_native_bf16_cooperative_matrix(info)
-        && info.support_fp16_arithmetic() && info.support_cooperative_matrix();
+    const bool scaled_fp16 = (attention && attention->convert_fp16)
+        || (!supports_native_bf16_cooperative_matrix(info) && info.support_fp16_arithmetic() && info.support_cooperative_matrix());
     ModelInventory models;
     auto preferred = plan_precision_memory(error, model, device, workloads, ram_budget, vram_budget, estimate,
         attention, available, scaled_fp16, models);
