@@ -30,6 +30,7 @@ enum class AttentionPrecision
 };
 
 constexpr float attention_operand_scale = 32.f;
+constexpr int max_attention_output_chunks = 16;
 }
 
 AttentionKernels::AttentionKernels() = default;
@@ -124,7 +125,7 @@ void create_attention_kernels(AttentionKernels& kernels, const ncnn::VulkanDevic
         VkComponentTypeKHR acc = VK_COMPONENT_TYPE_FLOAT32_KHR;
         info.get_optimal_cooperative_matrix_mnk(1024, 1024, 1024, VK_COMPONENT_TYPE_FLOAT16_KHR,
             VK_COMPONENT_TYPE_FLOAT32_KHR, VK_SCOPE_SUBGROUP_KHR, m, n, k, sg, acc);
-        if (m != 16 || n != 16 || k != 16 || sg < n || (sg & (sg - 1)) || !supports_subgroup_size(sg)
+        if ((n != 16 && !(khr && n == 8)) || m != n || k != n || sg < n || (sg & (sg - 1)) || !supports_subgroup_size(sg)
             || acc != VK_COMPONENT_TYPE_FLOAT32_KHR)
             return;
 
@@ -171,7 +172,7 @@ void create_attention_kernels(AttentionKernels& kernels, const ncnn::VulkanDevic
     {
         const auto native = flash_attention_tile(device, true);
         const int m = native.m, n = native.n, k = native.k, sg = native.subgroup, pn = native.key_tiles;
-        if (pn && supports_subgroup_size(sg) && !(kDiTHeadWidth % n) && kDiTHeadWidth / n <= 8)
+        if (pn && supports_subgroup_size(sg) && !(kDiTHeadWidth % n) && kDiTHeadWidth / n <= max_attention_output_chunks)
         {
             const auto fits = [&](size_t shared, int wm)
             {
