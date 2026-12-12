@@ -79,6 +79,7 @@ layout(constant_id = 6) const uint UNROLL_P_N = 1;
 layout(constant_id = 7) const uint UNROLL_QK = 1;
 layout(constant_id = 8) const uint CACHE_Q = 0;
 layout(constant_id = 9) const uint PACK1 = 0;
+// 0 streams K, 1 prefetches a fragment, 2 stages the next tile during PV
 layout(constant_id = 10) const uint PREFETCH_K = 0;
 layout(constant_id = 11) const uint UNROLL_V_N = 1;
 layout(constant_id = 12) const uint HEAD_WIDTH = 128;
@@ -103,6 +104,8 @@ const uint ROWS = UNROLL_WG_M * UNROLL_SG_M * M;
 const uint THREADS = UNROLL_WG_M * subgroup_size;
 const uint K_VECS = QK_TILES_N * N * Kd8;
 const uint V_VECS = UNROLL_V_N * PV_TILES_K * K * Nd8;
+const uint KV_VECS = K_VECS > V_VECS ? K_VECS : V_VECS;
+const uint K_STRIDE = Q_TILES_K * Kd8 + 1;
 const uint K_LOADS = (K_VECS + THREADS - 1) / THREADS;
 const uint V_LOADS = (PV_TILES_K * K * Nd8 + THREADS - 1) / THREADS;
 
@@ -318,12 +321,12 @@ uvec4 load_v(uint head, uint row, uint col, KeyTile tile)
 #endif
 
 shared uvec4 tmp_q[(CACHE_Q == 2 ? Q_TILES_K : 1) * ROWS * Kd8];
-shared uvec4 tmp_kv[K_VECS > V_VECS ? K_VECS : V_VECS];
+shared uvec4 tmp_kv[KV_VECS + (PREFETCH_K == 2 ? KEY_GROUP * K_STRIDE : 0)];
 #if !coopmat_reductions || !H3_ATTENTION_CONVERT_P
-shared float tmp_s[ROWS * UNROLL_P_N * N];
-#endif
-#if !H3_ATTENTION_CONVERT_P
-shared uvec4 tmp_p[ROWS * PV_TILES_K * Kd8];
+// reuse each row of fp32 scores for the packed, K-aligned probabilities
+const uint P_PAIRS = PV_TILES_K * K / 2;
+const uint S_STRIDE = KEY_GROUP > P_PAIRS ? KEY_GROUP : P_PAIRS;
+shared uint tmp_s[ROWS * S_STRIDE];
 #endif
 shared float tmp_o[ROWS * N];
 
@@ -350,55 +353,75 @@ float reduceN_add(float val, uint n)
     return val;
 }
 
+#if !H3_ATTENTION_CONVERT_P
+uint pack_probability(vec2 prob)
+{
+#if H3_ATTENTION_SCALED_FP16
+    return packHalf2x16(prob * probability_scale);
+#else
+    return packBFloat2x16(prob);
+#endif
+}
+#endif
+
 #if !coopmat_reductions
 void online_softmax(uint first_key, uint mi, uint sgi, uint si,
     inout float row_max[rows_per_lane], inout float row_sum[rows_per_lane])
 {
     const uint lane = si % lanes_per_row;
-    const uint columns = KEY_GROUP;
+    const uint pairs = (P_PAIRS + lanes_per_row - 1) / lanes_per_row;
     [[unroll]] for (uint r = 0; r < rows_per_lane; r++)
     {
         const uint local_row = r * rows_per_step + si / lanes_per_row;
-        const uint zm = local_row / M;
-        const uint row = local_row % M;
-        const uint gm = (mi + zm) * M + row;
+        const uint gm = mi * M + local_row;
         const uint gr = sgi * UNROLL_SG_M * M + local_row;
         const bool valid_row = local_row < UNROLL_SG_M * M && gm < p.src_seqlen;
 
-        float scores[(UNROLL_P_N * N + lanes_per_row - 1) / lanes_per_row];
-        float tile_max = -3.402823e+38f;
-        [[unroll]] for (uint e = 0; e < (columns + lanes_per_row - 1) / lanes_per_row; e++)
+        vec2 scores[(P_PAIRS + lanes_per_row - 1) / lanes_per_row];
+        vec2 tile_max = vec2(-3.402823e+38f);
+        [[unroll]] for (uint e = 0; e < pairs; e++)
         {
-            const uint n = e * lanes_per_row + lane;
-            const uint idx = (((sgi * UNROLL_SG_M + zm) * UNROLL_P_N + n / N) * M + row) * N + n % N;
-            const bool valid = valid_row && n < columns && first_key + n < p.dst_seqlen;
-            const float score = valid ? tmp_s[idx] : -3.402823e+38f;
-            scores[e] = score;
-            tile_max = max(tile_max, score);
+            const uint n = (e * lanes_per_row + lane) * 2;
+            const uint idx = gr * S_STRIDE + n;
+            const bool valid = valid_row && n < KEY_GROUP;
+            vec2 s;
+            s.x = valid && first_key + n < p.dst_seqlen ? uintBitsToFloat(tmp_s[idx]) : -3.402823e+38f;
+            s.y = valid && first_key + n + 1 < p.dst_seqlen ? uintBitsToFloat(tmp_s[idx + 1]) : -3.402823e+38f;
+            scores[e] = s;
+            tile_max = max(tile_max, s);
         }
 
         const float old_max = row_max[r];
-        const float new_max = max(old_max, reduceN_max(tile_max, lanes_per_row));
+        const float new_max = max(old_max, reduceN_max(max(tile_max.x, tile_max.y), lanes_per_row));
         const float correction = exp(old_max - new_max);
         row_max[r] = new_max;
+#if !H3_ATTENTION_CONVERT_P
+        // packed writes may overlap scores read by another lane
+        subgroupBarrier();
+#endif
 
-        [[unroll]] for (uint e = 0; e < (columns + lanes_per_row - 1) / lanes_per_row; e++)
+        float total = 0.f;
+        [[unroll]] for (uint e = 0; e < pairs; e++)
         {
-            const uint n = e * lanes_per_row + lane;
-            const uint idx = (((sgi * UNROLL_SG_M + zm) * UNROLL_P_N + n / N) * M + row) * N + n % N;
-            const bool valid = valid_row && n < columns && first_key + n < p.dst_seqlen;
-            const float prob = valid ? exp(scores[e] - new_max) : 0.f;
-            scores[e] = reduceN_add(prob, lanes_per_row);
-            if (local_row < UNROLL_SG_M * M && n < columns)
-                tmp_s[idx] = prob;
+            const uint n = (e * lanes_per_row + lane) * 2;
+            const bool valid = valid_row && n < KEY_GROUP;
+            vec2 prob = exp(scores[e] - new_max);
+            if (!valid || first_key + n >= p.dst_seqlen)
+                prob.x = 0.f;
+            if (!valid || first_key + n + 1 >= p.dst_seqlen)
+                prob.y = 0.f;
+            total += prob.x + prob.y;
+            if (local_row < UNROLL_SG_M * M && n < PV_TILES_K * K)
+            {
+#if H3_ATTENTION_CONVERT_P
+                tmp_s[gr * S_STRIDE + n] = floatBitsToUint(prob.x);
+                tmp_s[gr * S_STRIDE + n + 1] = floatBitsToUint(prob.y);
+#else
+                tmp_s[gr * S_STRIDE + n / 2] = pack_probability(prob);
+#endif
+            }
         }
-        // combine lane groups in the original reduction order
-        [[unroll]] for (uint stride = 1; stride < (columns + lanes_per_row - 1) / lanes_per_row; stride *= 2)
-        {
-            [[unroll]] for (uint e = 0; e + stride < (columns + lanes_per_row - 1) / lanes_per_row; e += stride * 2)
-                scores[e] += scores[e + stride];
-        }
-        row_sum[r] = row_sum[r] * correction + scores[0];
+        row_sum[r] = row_sum[r] * correction + reduceN_add(total, lanes_per_row);
         if (lane == 0 && local_row < UNROLL_SG_M * M)
             smem_correction[gr] = correction;
     }
@@ -648,6 +671,19 @@ void main()
         }
     }
 
+    if (PREFETCH_K == 2)
+    {
+        const KeyTile tile = key_tile(head, 0, KEY_GROUP);
+        [[unroll]] for (uint idx = li; idx < KEY_GROUP * Q_TILES_K * Kd8; idx += THREADS)
+        {
+            const uint row = idx / (Q_TILES_K * Kd8);
+            const uint col = idx % (Q_TILES_K * Kd8);
+            tmp_kv[KV_VECS + row * K_STRIDE + col] =
+                row < p.dst_seqlen && col < HEAD_WIDTH_D8 ? load_k(head, row, col, tile) : uvec4(0);
+        }
+        barrier();
+    }
+
     [[dont_unroll]] for (uint first = 0; first < p.dst_seqlen; first += QK_TILES_N * N)
     {
         const uint end = min(first + QK_TILES_N * N, uint(p.dst_seqlen));
@@ -657,8 +693,8 @@ void main()
             [[unroll]] for (uint zm = 0; zm < UNROLL_SG_M; zm++)
                 qkm[zp][zm] = MAT_ACC(0.f);
 
-        uvec4 prefetch_k[PREFETCH_K != 0 ? K_LOADS : 1];
-        if (PREFETCH_K != 0)
+        uvec4 prefetch_k[PREFETCH_K == 1 ? K_LOADS : 1];
+        if (PREFETCH_K == 1)
         {
             [[unroll]] for (uint q = 0; q < K_LOADS; q++)
             {
@@ -673,37 +709,40 @@ void main()
         // P = QK
         [[dont_unroll]] for (uint k = 0; k < Q_TILES_K; k++)
         {
-            barrier();
-
-            [[unroll]] for (uint q = 0; q < K_LOADS; q++)
+            if (PREFETCH_K != 2)
             {
-                const uint idx = q * THREADS + li;
-                if (idx < K_VECS)
+                barrier();
+
+                [[unroll]] for (uint q = 0; q < K_LOADS; q++)
                 {
-                    if (PREFETCH_K != 0)
-                        tmp_kv[idx] = prefetch_k[q];
-                    else
+                    const uint idx = q * THREADS + li;
+                    if (idx < K_VECS)
                     {
-                        const uint row = first + idx / Kd8;
-                        const uint col = k * Kd8 + idx % Kd8;
-                        tmp_kv[idx] = row < end && col < HEAD_WIDTH_D8 ? load_k(head, row, col, tile) : uvec4(0);
+                        if (PREFETCH_K == 1)
+                            tmp_kv[idx] = prefetch_k[q];
+                        else
+                        {
+                            const uint row = first + idx / Kd8;
+                            const uint col = k * Kd8 + idx % Kd8;
+                            tmp_kv[idx] = row < end && col < HEAD_WIDTH_D8 ? load_k(head, row, col, tile) : uvec4(0);
+                        }
                     }
                 }
-            }
 
-            if (CACHE_Q == 0)
-            {
-                [[unroll]] for (uint idx = si; idx < rows_per_subgroup * Kd8; idx += subgroup_size)
+                if (CACHE_Q == 0)
                 {
-                    const uint row = mi * M + idx / Kd8;
-                    const uint col = k * Kd8 + idx % Kd8;
-                    tmp_q[sgi * rows_per_subgroup * Kd8 + idx] =
-                        row < p.src_seqlen && col < HEAD_WIDTH_D8 ? load_q(head, row, col) : uvec4(0);
+                    [[unroll]] for (uint idx = si; idx < rows_per_subgroup * Kd8; idx += subgroup_size)
+                    {
+                        const uint row = mi * M + idx / Kd8;
+                        const uint col = k * Kd8 + idx % Kd8;
+                        tmp_q[sgi * rows_per_subgroup * Kd8 + idx] =
+                            row < p.src_seqlen && col < HEAD_WIDTH_D8 ? load_q(head, row, col) : uvec4(0);
+                    }
                 }
+                barrier();
             }
-            barrier();
 
-            if (PREFETCH_K != 0 && k + 1 < Q_TILES_K)
+            if (PREFETCH_K == 1 && k + 1 < Q_TILES_K)
             {
                 [[unroll]] for (uint q = 0; q < K_LOADS; q++)
                 {
@@ -731,16 +770,20 @@ void main()
             [[unroll]] for (uint zp = 0; zp < QK_TILES_N; zp++)
             {
                 MAT_B km;
-                coopMatLoad(km, tmp_kv, zp * N * Kd8, Kd8 * coopmat_16bit_stride_scale, gl_CooperativeMatrixLayoutColumnMajor);
+                const uint stride = PREFETCH_K == 2 ? K_STRIDE : Kd8;
+                const uint offset = PREFETCH_K == 2 ? KV_VECS + k * Kd8 : 0;
+                coopMatLoad(km, tmp_kv, offset + zp * N * stride, stride * coopmat_16bit_stride_scale, gl_CooperativeMatrixLayoutColumnMajor);
                 [[unroll]] for (uint zm = 0; zm < UNROLL_SG_M; zm++)
                     qkm[zp][zm] = coopMatMulAdd(qm[zm], km, qkm[zp][zm]);
             }
         }
 
+        const uint next = first + KEY_GROUP;
+        const KeyTile next_tile = key_tile(head, next, KEY_GROUP);
         [[unroll]] for (uint panel = 0; panel < UNROLL_QK; panel++)
         {
             const uint first_key = first + panel * KEY_GROUP;
-            if (first_key >= p.dst_seqlen)
+            if (UNROLL_QK > 1 && first_key >= p.dst_seqlen)
                 break;
             const uint key_end = min(first_key + KEY_GROUP, uint(p.dst_seqlen));
 
@@ -805,7 +848,7 @@ void main()
             [[unroll]] for (uint zm = 0; zm < UNROLL_SG_M; zm++)
                 [[unroll]] for (uint zp = 0; zp < UNROLL_P_N; zp++)
                     coopMatStore(qkm[panel * UNROLL_P_N + zp][zm], tmp_s,
-                        ((sgi * UNROLL_SG_M + zm) * UNROLL_P_N + zp) * M * N, N, gl_CooperativeMatrixLayoutRowMajor);
+                        (sgi * UNROLL_SG_M + zm) * M * S_STRIDE + zp * N, S_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
             subgroupBarrier();
 #endif
 
@@ -825,7 +868,7 @@ void main()
                     MAT_ACC a = qkm[panel * UNROLL_P_N + zp][zm];
 #else
                     MAT_ACC a;
-                    coopMatLoad(a, tmp_s, ((sgi * UNROLL_SG_M + zm) * UNROLL_P_N + zp) * M * N, N,
+                    coopMatLoad(a, tmp_s, (sgi * UNROLL_SG_M + zm) * M * S_STRIDE + zp * N, S_STRIDE,
                         gl_CooperativeMatrixLayoutRowMajor);
 #endif
 #if !H3_ATTENTION_SCALED_FP16 && ncnn_vendorID == 0x1002
@@ -836,34 +879,30 @@ void main()
                 }
             }
 #else
-            // transpose the tile order from N-wide score fragments into K-wide PV inputs
-            [[unroll]] for (uint idx = si; idx < PV_TILES_K * rows_per_subgroup * Kd8; idx += subgroup_size)
+#if coopmat_reductions
+            // the reduction produced fp32 probabilities, but N and K may differ
+            uint packed[(UNROLL_SG_M * M * P_PAIRS + subgroup_size - 1) / subgroup_size];
+            [[unroll]] for (uint idx = si; idx < rows_per_subgroup * P_PAIRS; idx += subgroup_size)
             {
-                const uint tile_k = idx / (rows_per_subgroup * Kd8);
-                const uint zm_row = idx / Kd8 % rows_per_subgroup;
-                const uint key = tile_k * K + idx % Kd8 * 8;
-                uvec4 packed = uvec4(0);
-                if (key < KEY_GROUP)
-                {
-                    const uint offset = (((sgi * UNROLL_SG_M + zm_row / M) * UNROLL_P_N + key / N) * M
-                        + zm_row % M) * N + key % N;
-                    const vec4 a = vec4(tmp_s[offset], tmp_s[offset + 1], tmp_s[offset + 2], tmp_s[offset + 3]);
-                    const vec4 b = vec4(tmp_s[offset + 4], tmp_s[offset + 5], tmp_s[offset + 6], tmp_s[offset + 7]);
-#if H3_ATTENTION_SCALED_FP16
-                    packed = uvec4(packHalf2x16(a.xy * probability_scale), packHalf2x16(a.zw * probability_scale),
-                        packHalf2x16(b.xy * probability_scale), packHalf2x16(b.zw * probability_scale));
-#else
-                    packed = uvec4(packBFloat2x16(a.xy), packBFloat2x16(a.zw), packBFloat2x16(b.xy), packBFloat2x16(b.zw));
-#endif
-                }
-                tmp_p[(sgi * PV_TILES_K + tile_k) * rows_per_subgroup * Kd8 + idx % (rows_per_subgroup * Kd8)] = packed;
+                const uint row = sgi * rows_per_subgroup + idx / P_PAIRS;
+                const uint n = idx % P_PAIRS * 2;
+                const uint offset = row * S_STRIDE + n;
+                packed[idx / subgroup_size] = n < KEY_GROUP
+                    ? pack_probability(uintBitsToFloat(uvec2(tmp_s[offset], tmp_s[offset + 1]))) : 0;
             }
             subgroupBarrier();
-
+            [[unroll]] for (uint idx = si; idx < rows_per_subgroup * P_PAIRS; idx += subgroup_size)
+            {
+                const uint row = sgi * rows_per_subgroup + idx / P_PAIRS;
+                tmp_s[row * S_STRIDE + idx % P_PAIRS] = packed[idx / subgroup_size];
+            }
+            subgroupBarrier();
+#endif
             [[unroll]] for (uint zp = 0; zp < PV_TILES_K; zp++)
                 [[unroll]] for (uint zm = 0; zm < UNROLL_SG_M; zm++)
-                    coopMatLoad(pm[zp][zm], tmp_p, ((sgi * PV_TILES_K + zp) * UNROLL_SG_M + zm) * M * Kd8,
-                        Kd8 * coopmat_16bit_stride_scale, gl_CooperativeMatrixLayoutRowMajor);
+                    coopMatLoad(pm[zp][zm], tmp_s, (sgi * UNROLL_SG_M + zm) * M * S_STRIDE + zp * K / 2,
+                        S_STRIDE * coopmat_16bit_stride_scale, gl_CooperativeMatrixLayoutRowMajor);
+
 #endif
 
             // O += PV
@@ -913,6 +952,18 @@ void main()
                         [[unroll]] for (uint zm = 0; zm < UNROLL_SG_M; zm++)
                             om[c + d][zm] = coopMatMulAdd(pm[zp][zm], vm, om[c + d][zm]);
                     }
+
+                // overlap the next key tile with PV when the whole query is cached
+                if (PREFETCH_K == 2 && next < p.dst_seqlen)
+                {
+                    [[unroll]] for (uint idx = li; idx < KEY_GROUP * UNROLL_V_N * Kd8; idx += THREADS)
+                    {
+                        const uint row = idx / (UNROLL_V_N * Kd8);
+                        const uint col = c * Kd8 + idx % (UNROLL_V_N * Kd8);
+                        tmp_kv[KV_VECS + row * K_STRIDE + col] =
+                            next + row < p.dst_seqlen && col < HEAD_WIDTH_D8 ? load_k(head, next + row, col, next_tile) : uvec4(0);
+                    }
+                }
             }
             // wait for all subgroups before reusing the scratch
             barrier();

@@ -455,10 +455,12 @@ static MemoryPlan plan_attention_memory(std::string& error, const std::string& m
     const std::vector<MemoryWorkload>& workloads, uint64_t ram_budget, uint64_t vram_budget, bool estimate,
     const AttentionKernels* attention, int heads, const MemorySnapshot& available, bool scaled_fp16, ModelInventory& models)
 {
-    const int scaled_heads = scaled_fp16 ? heads : 0;
-    const int unpack_heads = scaled_fp16 ? 0 : heads;
+    const bool scaled_attention = scaled_fp16 && attention && attention->convert_fp16;
+    const int scaled_heads = scaled_attention ? heads : 0;
+    const int unpack_heads = scaled_attention ? 0 : heads;
     if (attention && !attention->pipeline(false, unpack_heads))
         attention = nullptr;
+    const bool segmented = attention && attention->supports_segmented(unpack_heads, scaled_fp16);
     MemoryPlan result;
     result.attention_unpack_heads = unpack_heads;
     result.attention_scaled_heads = scaled_heads;
@@ -474,9 +476,9 @@ static MemoryPlan plan_attention_memory(std::string& error, const std::string& m
     };
     if (attention)
     {
-        if (attention->direct.pipeline(attention->cache != nullptr))
+        if (attention->direct.pipeline(segmented))
             layouts[1].compact_attention = attention_dispatch_limits(*attention, device);
-        layouts[1].direct_attention = scaled_fp16 && attention->convert_fp16
+        layouts[1].direct_attention = scaled_attention
             ? scaled_attention_dispatch_limits(*attention, device, scaled_heads)
             : attention_dispatch_limits(*attention, device, unpack_heads);
     }
@@ -757,7 +759,7 @@ static MemoryPlan plan_attention_memory(std::string& error, const std::string& m
 
             auto inventory = inspect ? base : *models.graphs[i];
             if (transformer)
-                prepare_transformer_graph(error, inventory, requests[i].front().rough, 1024, 3, attention && attention->pipeline(true, unpack_heads),
+                prepare_transformer_graph(error, inventory, requests[i].front().rough, 1024, 3, segmented,
                     attention && attention->pack_keys_values(), scaled_fp16);
             if (error.empty() && inspect && layout.gemm_scaled_fp16)
                 inspect_gemm_weights(error, prefix + ".ncnn.bin", inventory, spans, layout,
@@ -820,14 +822,15 @@ static MemoryPlan plan_precision_memory(std::string& error, const std::string& m
     const std::vector<MemoryWorkload>& workloads, uint64_t ram_budget, uint64_t vram_budget, bool estimate,
     const AttentionKernels* attention, const MemorySnapshot& available, bool scaled_fp16, ModelInventory& models)
 {
-    const bool scaled_grouped = scaled_fp16 && attention && attention->convert_fp16 && attention->scaled_fp16.segmented
+    const bool scaled_attention = scaled_fp16 && attention && attention->convert_fp16;
+    const bool scaled_grouped = scaled_attention && attention->supports_segmented(0, true)
         && std::any_of(workloads.begin(), workloads.end(), [](const MemoryWorkload& workload)
         {
             return workload.rough_mode >= 2 && workload.steps > 2;
         });
-    const bool unpacked = !scaled_fp16 && attention && attention->unpacked.pipeline(attention->cache != nullptr) != nullptr;
+    const bool unpacked = !scaled_attention && attention && attention->unpacked.contiguous;
     const bool grouped = scaled_grouped || unpacked;
-    const bool prefer_native = !scaled_fp16 && !unpacked && attention && attention->prefer_unpacked;
+    const bool prefer_native = !scaled_attention && !unpacked && attention && attention->prefer_unpacked;
     if (!grouped && !prefer_native)
         return plan_attention_memory(error, model, device, workloads, ram_budget, vram_budget, estimate, attention, 0, available, scaled_fp16, models);
 

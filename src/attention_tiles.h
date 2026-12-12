@@ -59,6 +59,10 @@ struct AttentionKernels
     {
         return (unpack ? unpacked : direct).pipeline(split);
     }
+    bool supports_segmented(int unpack, bool scaled) const
+    {
+        return pipeline(true, unpack) && (!scaled || !convert_fp16 || (scaled_fp16.segmented && range_fallback.segmented));
+    }
     bool pack_keys_values() const { return permute && concat; }
 };
 
