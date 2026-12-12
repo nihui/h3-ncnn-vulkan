@@ -4,14 +4,13 @@
 #version 450
 
 #if ncnn_vendorID == 0x1002
-#if ncnn_VK_KHR_cooperative_matrix && ncnn_driverID == 1 && ncnn_VK_KHR_external_memory_win32
+#define round_bf16_probability 1
+#if ncnn_driverID == 1 && ncnn_VK_KHR_external_memory_win32
 #define unroll_output_init 1
 #endif
 #elif ncnn_vendorID == 0x5143 || ncnn_vendorID == 0x13b5
-#if ncnn_VK_KHR_cooperative_matrix
 // adreno and mali count the packed input stride in 32-bit words
 #define coopmat_16bit_stride_scale 2
-#endif
 #endif
 
 #ifndef coopmat_16bit_stride_scale
@@ -26,17 +25,10 @@
 
 #extension GL_KHR_memory_scope_semantics : require
 #extension GL_EXT_shader_explicit_arithmetic_types : require
-#if ncnn_VK_KHR_cooperative_matrix
 #extension GL_KHR_cooperative_matrix : require
-#if H3_ATTENTION_SCALED_FP16
-#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
-#endif
-#elif ncnn_VK_NV_cooperative_matrix
-#extension GL_NV_cooperative_matrix : require
-#endif
 
 // cooperative matrix conversions and reductions
-#if ncnn_VK_KHR_cooperative_matrix && ((ncnn_VK_EXT_cooperative_matrix_maintenance1 && GL_EXT_cooperative_matrix_maintenance1) || (!ncnn_VK_EXT_cooperative_matrix_maintenance1 && ncnn_VK_NV_cooperative_matrix2 && GL_NV_cooperative_matrix2 && ncnn_maintenance4))
+#if (ncnn_VK_EXT_cooperative_matrix_maintenance1 && GL_EXT_cooperative_matrix_maintenance1) || (!ncnn_VK_EXT_cooperative_matrix_maintenance1 && ncnn_VK_NV_cooperative_matrix2 && GL_NV_cooperative_matrix2 && ncnn_maintenance4)
 #define coopmat_conversions ncnn_cooperativeMatrixConversions
 #define coopmat_reductions  (ncnn_cooperativeMatrixReductions && ncnn_cooperativeMatrixPerElementOperations)
 
@@ -49,25 +41,9 @@
 #endif
 #endif
 
-#if ncnn_VK_KHR_cooperative_matrix
-#if H3_ATTENTION_SCALED_FP16
-#define MAT_INPUT float16_t
-#else
-#define MAT_INPUT bfloat16_t
-#endif
-#define MAT_A coopmat<MAT_INPUT, gl_ScopeSubgroup, M, K, gl_MatrixUseA>
-#define MAT_B coopmat<MAT_INPUT, gl_ScopeSubgroup, K, N, gl_MatrixUseB>
+#define MAT_A coopmat<bfloat16_t, gl_ScopeSubgroup, M, K, gl_MatrixUseA>
+#define MAT_B coopmat<bfloat16_t, gl_ScopeSubgroup, K, N, gl_MatrixUseB>
 #define MAT_ACC coopmat<float, gl_ScopeSubgroup, M, N, gl_MatrixUseAccumulator>
-#elif ncnn_VK_NV_cooperative_matrix
-#define MAT_A fcoopmatNV<16, gl_ScopeSubgroup, M, K>
-#define MAT_B fcoopmatNV<16, gl_ScopeSubgroup, K, N>
-#define MAT_ACC fcoopmatNV<32, gl_ScopeSubgroup, M, N>
-#define coopMatLoad coopMatLoadNV
-#define coopMatStore coopMatStoreNV
-#define coopMatMulAdd coopMatMulAddNV
-#define gl_CooperativeMatrixLayoutRowMajor false
-#define gl_CooperativeMatrixLayoutColumnMajor true
-#endif
 
 layout(constant_id = 0) const uint M = 8;
 layout(constant_id = 1) const uint N = 8;
@@ -76,33 +52,28 @@ layout(constant_id = 3) const uint subgroup_size = 32;
 layout(constant_id = 4) const uint UNROLL_SG_M = 2;
 layout(constant_id = 5) const uint UNROLL_WG_M = 1;
 layout(constant_id = 6) const uint UNROLL_P_N = 1;
-layout(constant_id = 7) const uint UNROLL_QK = 1;
+layout(constant_id = 7) const uint UNROLL_V_N = 1;
 layout(constant_id = 8) const uint CACHE_Q = 0;
-layout(constant_id = 9) const uint PACK1 = 0;
-// 0 streams K, 1 prefetches a fragment, 2 stages the next tile during PV
-layout(constant_id = 10) const uint PREFETCH_K = 0;
-layout(constant_id = 11) const uint UNROLL_V_N = 1;
-layout(constant_id = 12) const uint HEAD_WIDTH = 128;
+layout(constant_id = 9) const uint PREFETCH_K = 0;
+layout(constant_id = 10) const uint HEAD_WIDTH = 128;
 // the AMD Windows initializer needs literal indices in the unspecialized source
-layout(constant_id = 13) const uint OUT_TILES_N = 16;
-#if H3_ATTENTION_SCALED_FP16
-layout(constant_id = 14) const float operand_scale = 1.f;
-const float probability_scale = 4096.f;
-#else
-const float operand_scale = 1.f;
-const float probability_scale = 1.f;
-#endif
+layout(constant_id = 11) const uint OUT_TILES_N = 16;
+layout(constant_id = 12) const uint PACK1 = 0;
+
+const bool cache_query = CACHE_Q == 1;
+const bool cache_query_shared = CACHE_Q == 2;
+const bool prefetch_key = PREFETCH_K == 1;
+const bool prefetch_key_tile = PREFETCH_K == 2;
 
 const uint Nd8 = N / 8;
 const uint Kd8 = K / 8;
 const uint HEAD_WIDTH_D8 = HEAD_WIDTH / 8;
 const uint Q_TILES_K = (HEAD_WIDTH + K - 1) / K;
 const uint KEY_GROUP = UNROLL_P_N * N;
-const uint QK_TILES_N = UNROLL_QK * UNROLL_P_N;
 const uint PV_TILES_K = (KEY_GROUP + K - 1) / K;
 const uint ROWS = UNROLL_WG_M * UNROLL_SG_M * M;
 const uint THREADS = UNROLL_WG_M * subgroup_size;
-const uint K_VECS = QK_TILES_N * N * Kd8;
+const uint K_VECS = KEY_GROUP * Kd8;
 const uint V_VECS = UNROLL_V_N * PV_TILES_K * K * Nd8;
 const uint KV_VECS = K_VECS > V_VECS ? K_VECS : V_VECS;
 const uint K_STRIDE = Q_TILES_K * Kd8 + 1;
@@ -125,14 +96,6 @@ layout(binding = 4) readonly buffer PK_blob { uvec4 PK_blob_data[]; };
 layout(binding = 5) readonly buffer PV_blob { uvec4 PV_blob_data[]; };
 layout(binding = 6) readonly buffer RK_blob { uvec4 RK_blob_data[]; };
 layout(binding = 7) readonly buffer RV_blob { uvec4 RV_blob_data[]; };
-#endif
-
-#if H3_ATTENTION_SCALED_FP16
-#if H3_SEGMENTED
-layout(binding = 8) readonly buffer range_blob { uint range_flags[]; };
-#else
-layout(binding = 4) readonly buffer range_blob { uint range_flags[]; };
-#endif
 #endif
 
 layout(push_constant) uniform parameter
@@ -167,8 +130,7 @@ layout(push_constant) uniform parameter
 #endif
 } p;
 
-// Each pack4 contains four heads at the same feature. Extract eight features
-// of one head for the shared matrix tile.
+// each pack4 holds four heads at the same feature, gather eight features of one head
 uvec4 gather_head(uvec4 a, uvec4 b, uvec4 c, uvec4 d, uint head)
 {
     uvec4 lo = (head & 2u) == 0 ? uvec4(a.x, b.x, c.x, d.x) : uvec4(a.y, b.y, c.y, d.y);
@@ -197,8 +159,7 @@ struct KeyTile
     uint packs;
 };
 
-// The outer key loop resolves a whole group of N tiles once. Only a group
-// crossing a segment boundary uses the per-row lookup.
+// resolve the source per row only when a tile crosses a segment boundary
 KeyTile key_tile(uint head, uint first, uint rows)
 {
     const uint end = min(first + rows, uint(p.dst_seqlen));
@@ -320,8 +281,8 @@ uvec4 load_v(uint head, uint row, uint col, KeyTile tile)
 }
 #endif
 
-shared uvec4 tmp_q[(CACHE_Q == 2 ? Q_TILES_K : 1) * ROWS * Kd8];
-shared uvec4 tmp_kv[KV_VECS + (PREFETCH_K == 2 ? KEY_GROUP * K_STRIDE : 0)];
+shared uvec4 tmp_q[(cache_query_shared ? Q_TILES_K : 1) * ROWS * Kd8];
+shared uvec4 tmp_kv[KV_VECS + (prefetch_key_tile ? KEY_GROUP * K_STRIDE : 0)];
 #if !coopmat_reductions || !H3_ATTENTION_CONVERT_P
 // reuse each row of fp32 scores for the packed, K-aligned probabilities
 const uint P_PAIRS = PV_TILES_K * K / 2;
@@ -352,17 +313,6 @@ float reduceN_add(float val, uint n)
     }
     return val;
 }
-
-#if !H3_ATTENTION_CONVERT_P
-uint pack_probability(vec2 prob)
-{
-#if H3_ATTENTION_SCALED_FP16
-    return packHalf2x16(prob * probability_scale);
-#else
-    return packBFloat2x16(prob);
-#endif
-}
-#endif
 
 #if !coopmat_reductions
 void online_softmax(uint first_key, uint mi, uint sgi, uint si,
@@ -417,7 +367,7 @@ void online_softmax(uint first_key, uint mi, uint sgi, uint si,
                 tmp_s[gr * S_STRIDE + n] = floatBitsToUint(prob.x);
                 tmp_s[gr * S_STRIDE + n + 1] = floatBitsToUint(prob.y);
 #else
-                tmp_s[gr * S_STRIDE + n / 2] = pack_probability(prob);
+                tmp_s[gr * S_STRIDE + n / 2] = packBFloat2x16(prob);
 #endif
             }
         }
@@ -434,14 +384,7 @@ void rescale_output(inout MAT_ACC om[OUT_TILES_N][UNROLL_SG_M], uint sgi)
         MAT_ACC correction;
         coopMatLoad(correction, smem_correction, (sgi * UNROLL_SG_M + zm) * M, 0, gl_CooperativeMatrixLayoutColumnMajor);
         [[unroll]] for (uint c = 0; c < OUT_TILES_N; c++)
-        {
-#if ncnn_VK_KHR_cooperative_matrix
             om[c][zm] = om[c][zm] * correction;
-#elif ncnn_VK_NV_cooperative_matrix
-            for (uint i = 0; i < om[c][zm].length(); i++)
-                om[c][zm][i] *= correction[i];
-#endif
-        }
     }
 }
 #endif
@@ -491,10 +434,6 @@ void main()
     const uint head = gl_WorkGroupID.z;
     if (head >= p.num_heads)
         return;
-#if H3_ATTENTION_SCALED_FP16
-    if (range_flags[head] != 0)
-        return;
-#endif
 
     const uint sgi = gl_SubgroupID;
     const uint si = gl_SubgroupInvocationID;
@@ -645,12 +584,12 @@ void main()
     }
 #endif
 
-    MAT_A query[CACHE_Q == 1 ? Q_TILES_K : 1][UNROLL_SG_M];
-    if (CACHE_Q != 0)
+    MAT_A query[cache_query ? Q_TILES_K : 1][UNROLL_SG_M];
+    if (cache_query || cache_query_shared)
     {
         [[unroll]] for (uint k = 0; k < Q_TILES_K; k++)
         {
-            const uint offset = CACHE_Q == 2 ? k * ROWS * Kd8 : 0;
+            const uint offset = cache_query_shared ? k * ROWS * Kd8 : 0;
             [[unroll]] for (uint idx = si; idx < rows_per_subgroup * Kd8; idx += subgroup_size)
             {
                 const uint row = mi * M + idx / Kd8;
@@ -658,7 +597,7 @@ void main()
                 tmp_q[offset + sgi * rows_per_subgroup * Kd8 + idx] =
                     row < p.src_seqlen && col < HEAD_WIDTH_D8 ? load_q(head, row, col) : uvec4(0);
             }
-            if (CACHE_Q == 1)
+            if (cache_query)
             {
                 subgroupBarrier();
                 [[unroll]] for (uint zm = 0; zm < UNROLL_SG_M; zm++)
@@ -671,7 +610,7 @@ void main()
         }
     }
 
-    if (PREFETCH_K == 2)
+    if (prefetch_key_tile)
     {
         const KeyTile tile = key_tile(head, 0, KEY_GROUP);
         [[unroll]] for (uint idx = li; idx < KEY_GROUP * Q_TILES_K * Kd8; idx += THREADS)
@@ -684,17 +623,17 @@ void main()
         barrier();
     }
 
-    [[dont_unroll]] for (uint first = 0; first < p.dst_seqlen; first += QK_TILES_N * N)
+    [[dont_unroll]] for (uint first = 0; first < p.dst_seqlen; first += KEY_GROUP)
     {
-        const uint end = min(first + QK_TILES_N * N, uint(p.dst_seqlen));
-        const KeyTile tile = key_tile(head, first, QK_TILES_N * N);
-        MAT_ACC qkm[QK_TILES_N][UNROLL_SG_M];
-        [[unroll]] for (uint zp = 0; zp < QK_TILES_N; zp++)
+        const uint end = min(first + KEY_GROUP, uint(p.dst_seqlen));
+        const KeyTile tile = key_tile(head, first, KEY_GROUP);
+        MAT_ACC qkm[UNROLL_P_N][UNROLL_SG_M];
+        [[unroll]] for (uint zp = 0; zp < UNROLL_P_N; zp++)
             [[unroll]] for (uint zm = 0; zm < UNROLL_SG_M; zm++)
                 qkm[zp][zm] = MAT_ACC(0.f);
 
-        uvec4 prefetch_k[PREFETCH_K == 1 ? K_LOADS : 1];
-        if (PREFETCH_K == 1)
+        uvec4 prefetch_k[prefetch_key ? K_LOADS : 1];
+        if (prefetch_key)
         {
             [[unroll]] for (uint q = 0; q < K_LOADS; q++)
             {
@@ -709,7 +648,7 @@ void main()
         // P = QK
         [[dont_unroll]] for (uint k = 0; k < Q_TILES_K; k++)
         {
-            if (PREFETCH_K != 2)
+            if (!prefetch_key_tile)
             {
                 barrier();
 
@@ -718,7 +657,7 @@ void main()
                     const uint idx = q * THREADS + li;
                     if (idx < K_VECS)
                     {
-                        if (PREFETCH_K == 1)
+                        if (prefetch_key)
                             tmp_kv[idx] = prefetch_k[q];
                         else
                         {
@@ -729,7 +668,7 @@ void main()
                     }
                 }
 
-                if (CACHE_Q == 0)
+                if (!cache_query && !cache_query_shared)
                 {
                     [[unroll]] for (uint idx = si; idx < rows_per_subgroup * Kd8; idx += subgroup_size)
                     {
@@ -742,7 +681,7 @@ void main()
                 barrier();
             }
 
-            if (PREFETCH_K == 1 && k + 1 < Q_TILES_K)
+            if (prefetch_key && k + 1 < Q_TILES_K)
             {
                 [[unroll]] for (uint q = 0; q < K_LOADS; q++)
                 {
@@ -757,21 +696,21 @@ void main()
             MAT_A qm[UNROLL_SG_M];
             [[unroll]] for (uint zm = 0; zm < UNROLL_SG_M; zm++)
             {
-                if (CACHE_Q == 1)
+                if (cache_query)
                     qm[zm] = query[k][zm];
                 else
                 {
-                    const uint offset = CACHE_Q == 2 ? k * ROWS * Kd8 : 0;
+                    const uint offset = cache_query_shared ? k * ROWS * Kd8 : 0;
                     coopMatLoad(qm[zm], tmp_q, offset + (sgi * UNROLL_SG_M + zm) * M * Kd8,
                         Kd8 * coopmat_16bit_stride_scale, gl_CooperativeMatrixLayoutRowMajor);
                 }
             }
 
-            [[unroll]] for (uint zp = 0; zp < QK_TILES_N; zp++)
+            [[unroll]] for (uint zp = 0; zp < UNROLL_P_N; zp++)
             {
                 MAT_B km;
-                const uint stride = PREFETCH_K == 2 ? K_STRIDE : Kd8;
-                const uint offset = PREFETCH_K == 2 ? KV_VECS + k * Kd8 : 0;
+                const uint stride = prefetch_key_tile ? K_STRIDE : Kd8;
+                const uint offset = prefetch_key_tile ? KV_VECS + k * Kd8 : 0;
                 coopMatLoad(km, tmp_kv, offset + zp * N * stride, stride * coopmat_16bit_stride_scale, gl_CooperativeMatrixLayoutColumnMajor);
                 [[unroll]] for (uint zm = 0; zm < UNROLL_SG_M; zm++)
                     qkm[zp][zm] = coopMatMulAdd(qm[zm], km, qkm[zp][zm]);
@@ -780,194 +719,184 @@ void main()
 
         const uint next = first + KEY_GROUP;
         const KeyTile next_tile = key_tile(head, next, KEY_GROUP);
-        [[unroll]] for (uint panel = 0; panel < UNROLL_QK; panel++)
-        {
-            const uint first_key = first + panel * KEY_GROUP;
-            if (UNROLL_QK > 1 && first_key >= p.dst_seqlen)
-                break;
-            const uint key_end = min(first_key + KEY_GROUP, uint(p.dst_seqlen));
 
-            [[unroll]] for (uint zp = 0; zp < UNROLL_P_N; zp++)
-                [[unroll]] for (uint zm = 0; zm < UNROLL_SG_M; zm++)
-                    qkm[panel * UNROLL_P_N + zp][zm] = qkm[panel * UNROLL_P_N + zp][zm] * (p.scale / (operand_scale * operand_scale));
+        [[unroll]] for (uint zp = 0; zp < UNROLL_P_N; zp++)
+            [[unroll]] for (uint zm = 0; zm < UNROLL_SG_M; zm++)
+                qkm[zp][zm] = qkm[zp][zm] * p.scale;
 
 #if coopmat_reductions
-            [[unroll]] for (uint zm = 0; zm < UNROLL_SG_M; zm++)
+        [[unroll]] for (uint zm = 0; zm < UNROLL_SG_M; zm++)
+        {
+            [[unroll]] for (uint zp = 0; zp < UNROLL_P_N; zp++)
             {
-                [[unroll]] for (uint zp = 0; zp < UNROLL_P_N; zp++)
-                {
-                    const uint i = panel * UNROLL_P_N + zp;
 #if ncnn_VK_EXT_cooperative_matrix_maintenance1
-                    coopMatPerElementEXT(qkm[i][zm], qkm[i][zm], coopmat_mask_tail, (mi + zm) * M, first_key + zp * N);
+                coopMatPerElementEXT(qkm[zp][zm], qkm[zp][zm], coopmat_mask_tail, (mi + zm) * M, first + zp * N);
 #elif ncnn_VK_NV_cooperative_matrix2
-                    coopMatPerElementNV(qkm[i][zm], qkm[i][zm], coopmat_mask_tail, (mi + zm) * M, first_key + zp * N);
+                coopMatPerElementNV(qkm[zp][zm], qkm[zp][zm], coopmat_mask_tail, (mi + zm) * M, first + zp * N);
 #endif
-                }
-
-                MAT_ACC tile_max = qkm[panel * UNROLL_P_N][zm];
-                [[unroll]] for (uint zp = 1; zp < UNROLL_P_N; zp++)
-                {
-#if ncnn_VK_EXT_cooperative_matrix_maintenance1
-                    coopMatPerElementEXT(tile_max, tile_max, coopmat_max, qkm[panel * UNROLL_P_N + zp][zm]);
-#elif ncnn_VK_NV_cooperative_matrix2
-                    coopMatPerElementNV(tile_max, tile_max, coopmat_max, qkm[panel * UNROLL_P_N + zp][zm]);
-#endif
-                }
-
-                MAT_ACC new_max;
-                MAT_ACC correction;
-#if ncnn_VK_EXT_cooperative_matrix_maintenance1
-                coopMatReduceEXT(new_max, tile_max, gl_CooperativeMatrixReduceRowEXT, coopmat_reduce_max);
-                coopMatPerElementEXT(new_max, new_max, coopmat_max, row_maxm[zm]);
-                coopMatPerElementEXT(correction, row_maxm[zm], coopmat_correction, new_max);
-#elif ncnn_VK_NV_cooperative_matrix2
-                coopMatReduceNV(new_max, tile_max, gl_CooperativeMatrixReduceRowNV, coopmat_reduce_max);
-                coopMatPerElementNV(new_max, new_max, coopmat_max, row_maxm[zm]);
-                coopMatPerElementNV(correction, row_maxm[zm], coopmat_correction, new_max);
-#endif
-
-                row_maxm[zm] = new_max;
-                row_summ[zm] *= correction;
-                [[unroll]] for (uint zp = 0; zp < UNROLL_P_N; zp++)
-                {
-                    const uint i = panel * UNROLL_P_N + zp;
-#if ncnn_VK_EXT_cooperative_matrix_maintenance1
-                    coopMatPerElementEXT(qkm[i][zm], qkm[i][zm], coopmat_softmax, new_max, (mi + zm) * M, first_key + zp * N);
-#elif ncnn_VK_NV_cooperative_matrix2
-                    coopMatPerElementNV(qkm[i][zm], qkm[i][zm], coopmat_softmax, new_max, (mi + zm) * M, first_key + zp * N);
-#endif
-                    row_summ[zm] += qkm[i][zm];
-                }
-
-                [[unroll]] for (uint c = 0; c < OUT_TILES_N; c++)
-                    om[c][zm] *= correction;
             }
+
+            MAT_ACC tile_max = qkm[0][zm];
+            [[unroll]] for (uint zp = 1; zp < UNROLL_P_N; zp++)
+            {
+#if ncnn_VK_EXT_cooperative_matrix_maintenance1
+                coopMatPerElementEXT(tile_max, tile_max, coopmat_max, qkm[zp][zm]);
+#elif ncnn_VK_NV_cooperative_matrix2
+                coopMatPerElementNV(tile_max, tile_max, coopmat_max, qkm[zp][zm]);
+#endif
+            }
+
+            MAT_ACC new_max;
+            MAT_ACC correction;
+#if ncnn_VK_EXT_cooperative_matrix_maintenance1
+            coopMatReduceEXT(new_max, tile_max, gl_CooperativeMatrixReduceRowEXT, coopmat_reduce_max);
+            coopMatPerElementEXT(new_max, new_max, coopmat_max, row_maxm[zm]);
+            coopMatPerElementEXT(correction, row_maxm[zm], coopmat_correction, new_max);
+#elif ncnn_VK_NV_cooperative_matrix2
+            coopMatReduceNV(new_max, tile_max, gl_CooperativeMatrixReduceRowNV, coopmat_reduce_max);
+            coopMatPerElementNV(new_max, new_max, coopmat_max, row_maxm[zm]);
+            coopMatPerElementNV(correction, row_maxm[zm], coopmat_correction, new_max);
+#endif
+
+            row_maxm[zm] = new_max;
+            row_summ[zm] *= correction;
+            [[unroll]] for (uint zp = 0; zp < UNROLL_P_N; zp++)
+            {
+#if ncnn_VK_EXT_cooperative_matrix_maintenance1
+                coopMatPerElementEXT(qkm[zp][zm], qkm[zp][zm], coopmat_softmax, new_max, (mi + zm) * M, first + zp * N);
+#elif ncnn_VK_NV_cooperative_matrix2
+                coopMatPerElementNV(qkm[zp][zm], qkm[zp][zm], coopmat_softmax, new_max, (mi + zm) * M, first + zp * N);
+#endif
+                row_summ[zm] += qkm[zp][zm];
+            }
+
+            [[unroll]] for (uint c = 0; c < OUT_TILES_N; c++)
+                om[c][zm] *= correction;
+        }
 #endif
 
 #if !coopmat_reductions || !H3_ATTENTION_CONVERT_P
-            [[unroll]] for (uint zm = 0; zm < UNROLL_SG_M; zm++)
-                [[unroll]] for (uint zp = 0; zp < UNROLL_P_N; zp++)
-                    coopMatStore(qkm[panel * UNROLL_P_N + zp][zm], tmp_s,
-                        (sgi * UNROLL_SG_M + zm) * M * S_STRIDE + zp * N, S_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
-            subgroupBarrier();
+        [[unroll]] for (uint zm = 0; zm < UNROLL_SG_M; zm++)
+            [[unroll]] for (uint zp = 0; zp < UNROLL_P_N; zp++)
+                coopMatStore(qkm[zp][zm], tmp_s,
+                    (sgi * UNROLL_SG_M + zm) * M * S_STRIDE + zp * N, S_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+        subgroupBarrier();
 #endif
 
 #if !coopmat_reductions
-            online_softmax(first_key, mi, sgi, si, row_max, row_sum);
-            subgroupBarrier();
-            rescale_output(om, sgi);
+        online_softmax(first, mi, sgi, si, row_max, row_sum);
+        subgroupBarrier();
+        rescale_output(om, sgi);
 #endif
 
-            MAT_A pm[PV_TILES_K][UNROLL_SG_M];
+        MAT_A pm[PV_TILES_K][UNROLL_SG_M];
 #if H3_ATTENTION_CONVERT_P
-            [[unroll]] for (uint zp = 0; zp < UNROLL_P_N; zp++)
+        [[unroll]] for (uint zp = 0; zp < UNROLL_P_N; zp++)
+        {
+            [[unroll]] for (uint zm = 0; zm < UNROLL_SG_M; zm++)
             {
-                [[unroll]] for (uint zm = 0; zm < UNROLL_SG_M; zm++)
-                {
 #if coopmat_reductions
-                    MAT_ACC a = qkm[panel * UNROLL_P_N + zp][zm];
+                MAT_ACC a = qkm[zp][zm];
 #else
-                    MAT_ACC a;
-                    coopMatLoad(a, tmp_s, (sgi * UNROLL_SG_M + zm) * M * S_STRIDE + zp * N, S_STRIDE,
-                        gl_CooperativeMatrixLayoutRowMajor);
+                MAT_ACC a;
+                coopMatLoad(a, tmp_s, (sgi * UNROLL_SG_M + zm) * M * S_STRIDE + zp * N, S_STRIDE,
+                    gl_CooperativeMatrixLayoutRowMajor);
 #endif
-#if !H3_ATTENTION_SCALED_FP16 && ncnn_vendorID == 0x1002
-                    [[unroll]] for (uint i = 0; i < a.length(); i++)
-                        a[i] = roundBFloat16(a[i]);
+#if round_bf16_probability
+                [[unroll]] for (uint i = 0; i < a.length(); i++)
+                    a[i] = roundBFloat16(a[i]);
 #endif
-                    pm[zp][zm] = MAT_A(a * probability_scale);
-                }
+                pm[zp][zm] = MAT_A(a);
             }
+        }
 #else
 #if coopmat_reductions
-            // the reduction produced fp32 probabilities, but N and K may differ
-            uint packed[(UNROLL_SG_M * M * P_PAIRS + subgroup_size - 1) / subgroup_size];
-            [[unroll]] for (uint idx = si; idx < rows_per_subgroup * P_PAIRS; idx += subgroup_size)
-            {
-                const uint row = sgi * rows_per_subgroup + idx / P_PAIRS;
-                const uint n = idx % P_PAIRS * 2;
-                const uint offset = row * S_STRIDE + n;
-                packed[idx / subgroup_size] = n < KEY_GROUP
-                    ? pack_probability(uintBitsToFloat(uvec2(tmp_s[offset], tmp_s[offset + 1]))) : 0;
-            }
-            subgroupBarrier();
-            [[unroll]] for (uint idx = si; idx < rows_per_subgroup * P_PAIRS; idx += subgroup_size)
-            {
-                const uint row = sgi * rows_per_subgroup + idx / P_PAIRS;
-                tmp_s[row * S_STRIDE + idx % P_PAIRS] = packed[idx / subgroup_size];
-            }
-            subgroupBarrier();
+        // the reduction produced fp32 probabilities, but N and K may differ
+        uint packed[(UNROLL_SG_M * M * P_PAIRS + subgroup_size - 1) / subgroup_size];
+        [[unroll]] for (uint idx = si; idx < rows_per_subgroup * P_PAIRS; idx += subgroup_size)
+        {
+            const uint row = sgi * rows_per_subgroup + idx / P_PAIRS;
+            const uint n = idx % P_PAIRS * 2;
+            const uint offset = row * S_STRIDE + n;
+            packed[idx / subgroup_size] = n < KEY_GROUP
+                ? packBFloat2x16(uintBitsToFloat(uvec2(tmp_s[offset], tmp_s[offset + 1]))) : 0;
+        }
+        subgroupBarrier();
+        [[unroll]] for (uint idx = si; idx < rows_per_subgroup * P_PAIRS; idx += subgroup_size)
+        {
+            const uint row = sgi * rows_per_subgroup + idx / P_PAIRS;
+            tmp_s[row * S_STRIDE + idx % P_PAIRS] = packed[idx / subgroup_size];
+        }
+        subgroupBarrier();
 #endif
-            [[unroll]] for (uint zp = 0; zp < PV_TILES_K; zp++)
-                [[unroll]] for (uint zm = 0; zm < UNROLL_SG_M; zm++)
-                    coopMatLoad(pm[zp][zm], tmp_s, (sgi * UNROLL_SG_M + zm) * M * S_STRIDE + zp * K / 2,
-                        S_STRIDE * coopmat_16bit_stride_scale, gl_CooperativeMatrixLayoutRowMajor);
-
+        [[unroll]] for (uint zp = 0; zp < PV_TILES_K; zp++)
+            [[unroll]] for (uint zm = 0; zm < UNROLL_SG_M; zm++)
+                coopMatLoad(pm[zp][zm], tmp_s, (sgi * UNROLL_SG_M + zm) * M * S_STRIDE + zp * K / 2,
+                    S_STRIDE * coopmat_16bit_stride_scale, gl_CooperativeMatrixLayoutRowMajor);
 #endif
 
-            // O += PV
-            uvec4 prefetch_v[UNROLL_V_N][V_LOADS];
+        // O += PV
+        uvec4 prefetch_v[UNROLL_V_N][V_LOADS];
+        [[unroll]] for (uint d = 0; d < UNROLL_V_N; d++)
+        {
+            [[unroll]] for (uint q = 0; q < V_LOADS; q++)
+            {
+                const uint idx = q * THREADS + li;
+                const uint row = first + idx / Nd8;
+                const uint col = d * Nd8 + idx % Nd8;
+                if (idx < PV_TILES_K * K * Nd8)
+                    prefetch_v[d][q] = row < end && col < HEAD_WIDTH_D8 ? load_v(head, row, col, tile) : uvec4(0);
+            }
+        }
+        [[unroll]] for (uint c = 0; c < OUT_TILES_N; c += UNROLL_V_N)
+        {
+            barrier();
+
             [[unroll]] for (uint d = 0; d < UNROLL_V_N; d++)
-            {
                 [[unroll]] for (uint q = 0; q < V_LOADS; q++)
                 {
                     const uint idx = q * THREADS + li;
-                    const uint row = first_key + idx / Nd8;
-                    const uint col = d * Nd8 + idx % Nd8;
                     if (idx < PV_TILES_K * K * Nd8)
-                        prefetch_v[d][q] = row < key_end && col < HEAD_WIDTH_D8 ? load_v(head, row, col, tile) : uvec4(0);
+                        tmp_kv[d * PV_TILES_K * K * Nd8 + idx] = prefetch_v[d][q];
                 }
-            }
-            [[unroll]] for (uint c = 0; c < OUT_TILES_N; c += UNROLL_V_N)
-            {
-                barrier();
+            barrier();
 
+            if (c + UNROLL_V_N < OUT_TILES_N)
+            {
                 [[unroll]] for (uint d = 0; d < UNROLL_V_N; d++)
                     [[unroll]] for (uint q = 0; q < V_LOADS; q++)
                     {
                         const uint idx = q * THREADS + li;
+                        const uint row = first + idx / Nd8;
+                        const uint col = (c + UNROLL_V_N + d) * Nd8 + idx % Nd8;
                         if (idx < PV_TILES_K * K * Nd8)
-                            tmp_kv[d * PV_TILES_K * K * Nd8 + idx] = prefetch_v[d][q];
+                            prefetch_v[d][q] = row < end && col < HEAD_WIDTH_D8 ? load_v(head, row, col, tile) : uvec4(0);
                     }
-                barrier();
-
-                if (c + UNROLL_V_N < OUT_TILES_N)
+            }
+            [[unroll]] for (uint d = 0; d < UNROLL_V_N; d++)
+                [[unroll]] for (uint zp = 0; zp < PV_TILES_K; zp++)
                 {
-                    [[unroll]] for (uint d = 0; d < UNROLL_V_N; d++)
-                        [[unroll]] for (uint q = 0; q < V_LOADS; q++)
-                        {
-                            const uint idx = q * THREADS + li;
-                            const uint row = first_key + idx / Nd8;
-                            const uint col = (c + UNROLL_V_N + d) * Nd8 + idx % Nd8;
-                            if (idx < PV_TILES_K * K * Nd8)
-                                prefetch_v[d][q] = row < key_end && col < HEAD_WIDTH_D8 ? load_v(head, row, col, tile) : uvec4(0);
-                        }
+                    MAT_B vm;
+                    coopMatLoad(vm, tmp_kv, (d * PV_TILES_K + zp) * K * Nd8,
+                        Nd8 * coopmat_16bit_stride_scale, gl_CooperativeMatrixLayoutRowMajor);
+                    [[unroll]] for (uint zm = 0; zm < UNROLL_SG_M; zm++)
+                        om[c + d][zm] = coopMatMulAdd(pm[zp][zm], vm, om[c + d][zm]);
                 }
-                [[unroll]] for (uint d = 0; d < UNROLL_V_N; d++)
-                    [[unroll]] for (uint zp = 0; zp < PV_TILES_K; zp++)
-                    {
-                        MAT_B vm;
-                        coopMatLoad(vm, tmp_kv, (d * PV_TILES_K + zp) * K * Nd8,
-                            Nd8 * coopmat_16bit_stride_scale, gl_CooperativeMatrixLayoutRowMajor);
-                        [[unroll]] for (uint zm = 0; zm < UNROLL_SG_M; zm++)
-                            om[c + d][zm] = coopMatMulAdd(pm[zp][zm], vm, om[c + d][zm]);
-                    }
 
-                // overlap the next key tile with PV when the whole query is cached
-                if (PREFETCH_K == 2 && next < p.dst_seqlen)
+            // overlap the next key tile with PV when the whole query is cached
+            if (prefetch_key_tile && next < p.dst_seqlen)
+            {
+                [[unroll]] for (uint idx = li; idx < KEY_GROUP * UNROLL_V_N * Kd8; idx += THREADS)
                 {
-                    [[unroll]] for (uint idx = li; idx < KEY_GROUP * UNROLL_V_N * Kd8; idx += THREADS)
-                    {
-                        const uint row = idx / (UNROLL_V_N * Kd8);
-                        const uint col = c * Kd8 + idx % (UNROLL_V_N * Kd8);
-                        tmp_kv[KV_VECS + row * K_STRIDE + col] =
-                            next + row < p.dst_seqlen && col < HEAD_WIDTH_D8 ? load_k(head, next + row, col, next_tile) : uvec4(0);
-                    }
+                    const uint row = idx / (UNROLL_V_N * Kd8);
+                    const uint col = c * Kd8 + idx % (UNROLL_V_N * Kd8);
+                    tmp_kv[KV_VECS + row * K_STRIDE + col] =
+                        next + row < p.dst_seqlen && col < HEAD_WIDTH_D8 ? load_k(head, next + row, col, next_tile) : uvec4(0);
                 }
             }
-            // wait for all subgroups before reusing the scratch
-            barrier();
         }
+        // wait for all subgroups before reusing the scratch
+        barrier();
     }
 
 #if coopmat_reductions
@@ -1017,12 +946,11 @@ void main()
                 const uint offset = (sgi * rows_per_subgroup + row) * N + col * 8;
                 vec4 a = vec4(tmp_o[offset], tmp_o[offset + 1], tmp_o[offset + 2], tmp_o[offset + 3]);
                 vec4 b = vec4(tmp_o[offset + 4], tmp_o[offset + 5], tmp_o[offset + 6], tmp_o[offset + 7]);
-                float inv = 1.f / (probability_scale * operand_scale);
 #if !coopmat_reductions
-                inv /= smem_row_sum[sgi * rows_per_subgroup + row];
-#endif
+                const float inv = 1.f / smem_row_sum[sgi * rows_per_subgroup + row];
                 a *= inv;
                 b *= inv;
+#endif
                 top_blob_data[p.out_base + head * (p.out_cstep / 8) + out_row * HEAD_WIDTH_D8 + out_col] =
                     uvec4(packBFloat2x16(a.xy), packBFloat2x16(a.zw), packBFloat2x16(b.xy), packBFloat2x16(b.zw));
             }

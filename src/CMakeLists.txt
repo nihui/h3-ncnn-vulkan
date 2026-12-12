@@ -46,7 +46,7 @@ add_executable(h3-ncnn-vulkan
     pipeline.cpp)
 # Embed the GLSL sources so installed binaries can compile for the selected device.
 foreach(shader h3ffn h3ffn_sg h3ffn_cm h3ffn_cm_packed_a h3ffn_bf16s_cm h3ffn_convert_fp16 h3ffn_pack_bf16
-        h3attention h3attention_sg h3attention_cm
+        h3attention h3attention_sg h3attention_cm h3attention_bf16s_cm
         h3attention_layout h3attention_convert_fp16)
     set(source "${CMAKE_CURRENT_SOURCE_DIR}/shader/${shader}.comp")
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${source}")
@@ -71,15 +71,13 @@ endforeach()
 h3_shader_variant(h3ffn_cm_packed_a_gate h3ffn_cm_packed_a H3FFN_GATE)
 h3_shader_variant(h3ffn_bf16s_cm_single h3ffn_bf16s_cm H3FFN_SINGLE_SUBGROUP)
 
-foreach(shader h3attention h3attention_sg h3attention_cm)
+foreach(shader h3attention h3attention_sg h3attention_cm h3attention_bf16s_cm)
     h3_shader_variant(${shader}_segmented ${shader} H3_SEGMENTED)
 endforeach()
-h3_shader_variant(h3attention_cm_convert_p h3attention_cm H3_ATTENTION_CONVERT_P)
-h3_shader_variant(h3attention_cm_convert_p_segmented h3attention_cm H3_ATTENTION_CONVERT_P H3_SEGMENTED)
-h3_shader_variant(h3attention_bf16s_cm h3attention_cm H3_ATTENTION_SCALED_FP16)
-h3_shader_variant(h3attention_bf16s_cm_segmented h3attention_cm H3_ATTENTION_SCALED_FP16 H3_SEGMENTED)
-h3_shader_variant(h3attention_bf16s_cm_convert_p h3attention_cm H3_ATTENTION_SCALED_FP16 H3_ATTENTION_CONVERT_P)
-h3_shader_variant(h3attention_bf16s_cm_convert_p_segmented h3attention_cm H3_ATTENTION_SCALED_FP16 H3_ATTENTION_CONVERT_P H3_SEGMENTED)
+foreach(shader h3attention_cm h3attention_bf16s_cm)
+    h3_shader_variant(${shader}_convert_p ${shader} H3_ATTENTION_CONVERT_P)
+    h3_shader_variant(${shader}_convert_p_segmented ${shader} H3_ATTENTION_CONVERT_P H3_SEGMENTED)
+endforeach()
 foreach(shader h3attention h3attention_sg)
     h3_shader_variant(${shader}_fallback ${shader} H3_ATTENTION_RANGE_FALLBACK)
     h3_shader_variant(${shader}_fallback_segmented ${shader} H3_ATTENTION_RANGE_FALLBACK H3_SEGMENTED)
