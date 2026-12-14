@@ -16,7 +16,29 @@ enum class VideoFormat
 {
     Unknown,
     WebM,
-    Matroska
+    Matroska,
+    MP4
+};
+
+enum class MsmfCodecMode
+{
+    Auto,
+    H264,
+    H265
+};
+
+enum class MsmfEncoderMode
+{
+    Auto,
+    Software,
+    Hardware
+};
+
+struct MediaWriterOptions
+{
+    int bitrate = 4000000;
+    MsmfCodecMode codec = MsmfCodecMode::Auto;
+    MsmfEncoderMode encoder = MsmfEncoderMode::Auto;
 };
 
 enum VideoStatus
@@ -32,7 +54,8 @@ enum VideoStatus
     VideoFileError = -8,
     VideoEncodingFailed = -9,
     VideoAudioEncodingFailed = -10,
-    VideoMuxingFailed = -11
+    VideoMuxingFailed = -11,
+    VideoEncoderUnavailable = -12
 };
 
 VideoFormat video_output_format(const std::string& path);
@@ -43,6 +66,9 @@ bool load_video_frames(std::string& error, const std::string& path, int max_fram
     const PrepareVideoFrame& prepare, std::vector<ncnn::Mat>& frames);
 
 class WebmVideoWriter;
+#if defined(_WIN32)
+class Mp4VideoWriter;
+#endif
 
 class MediaWriter
 {
@@ -50,12 +76,16 @@ public:
     MediaWriter();
     ~MediaWriter();
 
-    int open(const std::string& path, int width, int height, int frames);
+    int open(const std::string& path, int width, int height, int frames,
+        const MediaWriterOptions& options = {});
     int append_audio(const std::array<ncnn::Mat, 2>& audio, int clip_frames);
     int write_video(const ncnn::Mat& rgb);
     int finish();
 
 private:
     std::unique_ptr<WebmVideoWriter> writer_;
+#if defined(_WIN32)
+    std::unique_ptr<Mp4VideoWriter> mp4_writer_;
+#endif
 };
 }

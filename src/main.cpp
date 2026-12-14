@@ -16,7 +16,11 @@ void print_usage()
         "Usage: h3-ncnn-vulkan [options]\n\n"
         "  -h                 show this help\n"
         "  -p TEXT            prompt (one for the video or one per FL2VA segment)\n"
+#if defined(_WIN32)
+        "  -o PATH            lossy .webm, lossless .mkv or Windows .mp4 (default: output.webm)\n"
+#else
         "  -o PATH            lossy .webm or lossless .mkv (default: output.webm)\n"
+#endif
         "  -i PATH            FL2VA keyframe or Ref2VA image reference (repeat in order)\n"
         "  -s WIDTH,HEIGHT    output dimensions, multiples of 32\n"
         "  -f N               frames at 24 fps, rounded up (repeat per FL2VA segment)\n"
@@ -38,7 +42,13 @@ void print_usage()
         "  --kv-cache-mib N                  Vulkan K/V cache ceiling (default: 6144)\n"
         "  --ram-budget MiB                  process RAM budget (0=auto, default)\n"
         "  --vram-budget MiB                 Vulkan memory budget (0=auto, default)\n"
-        "  --estimate-memory                 calculate the memory plan without running inference\n");
+        "  --estimate-memory                 calculate the memory plan without running inference\n"
+#if defined(_WIN32)
+        "  --msmf-bitrate N                  MSMF video bitrate in bps (default: 4000000)\n"
+        "  --msmf-codec auto|h264|h265       MSMF output codec (default: auto, H.265 first)\n"
+        "  --msmf-encoder auto|software|hardware  MSMF encoder choice (default: auto)\n"
+#endif
+        );
 }
 
 template <class T> T number(std::string& error, std::string_view value, std::string_view name)
@@ -68,6 +78,38 @@ bool parse(std::string& error, int argc, char** argv, h3::RuntimeConfig& config,
             config.estimate_memory = true;
             continue;
         }
+#if defined(_WIN32)
+        if (option == "--msmf-codec")
+        {
+            if (i + 1 >= argc)
+                return fail("missing value for --msmf-codec");
+            const std::string_view mode = argv[++i];
+            if (mode == "auto")
+                request.msmf_codec = h3::MsmfCodecMode::Auto;
+            else if (mode == "h264")
+                request.msmf_codec = h3::MsmfCodecMode::H264;
+            else if (mode == "h265")
+                request.msmf_codec = h3::MsmfCodecMode::H265;
+            else
+                return fail("invalid --msmf-codec value");
+            continue;
+        }
+        if (option == "--msmf-encoder")
+        {
+            if (i + 1 >= argc)
+                return fail("missing value for --msmf-encoder");
+            const std::string_view mode = argv[++i];
+            if (mode == "auto")
+                request.msmf_encoder = h3::MsmfEncoderMode::Auto;
+            else if (mode == "software")
+                request.msmf_encoder = h3::MsmfEncoderMode::Software;
+            else if (mode == "hardware")
+                request.msmf_encoder = h3::MsmfEncoderMode::Hardware;
+            else
+                return fail("invalid --msmf-encoder value");
+            continue;
+        }
+#endif
         if (i + 1 == argc)
             return fail("missing value for " + std::string(option));
         const std::string_view value = argv[++i];
@@ -166,6 +208,14 @@ bool parse(std::string& error, int argc, char** argv, h3::RuntimeConfig& config,
             config.model = value;
         else if (option == "--output" || option == "-o")
             request.output = value;
+#if defined(_WIN32)
+        else if (option == "--msmf-bitrate")
+        {
+            request.msmf_bitrate = number<int>(error, value, option);
+            if (error.empty() && (request.msmf_bitrate < 100000 || request.msmf_bitrate > 100000000))
+                return fail("--msmf-bitrate must be between 100000 and 100000000");
+        }
+#endif
         else
             return fail("unknown option " + std::string(option));
         if (!error.empty())
