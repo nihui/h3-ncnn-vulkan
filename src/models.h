@@ -17,6 +17,7 @@ class VulkanDevice;
 namespace h3
 {
 class ReferenceKVCache;
+class Bf16Reader;
 struct AttentionKernels;
 class Lora;
 
@@ -41,7 +42,7 @@ public:
 
 private:
     std::unique_ptr<ncnn::Net> load(std::string& error, Component component, const StageMemory& plan,
-        const std::string& disk_directory);
+        const MemorySnapshot& available, bool keep_bf16);
 
     std::string directory_;
     int gpu_;
@@ -51,6 +52,7 @@ private:
     bool released_ = false;
     std::unique_ptr<ReferenceKVCache> cache_;
     std::unique_ptr<AttentionKernels> attention_;
+    std::unique_ptr<Bf16Reader> weights_;
     std::unique_ptr<ncnn::Net> net_;
 };
 

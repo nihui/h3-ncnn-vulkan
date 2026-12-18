@@ -123,6 +123,12 @@ const char* model_path(Component component);
 bool model_bf16(Component component);
 bool model_subgroup_ops(Component component, const ncnn::VulkanDevice* device);
 const char* component_name(Component component);
+struct GemmKernel
+{
+    int m = 0, n = 0, k = 0, subgroup = 0;
+    int sg_m = 1, sg_n = 1, sg_k = 1, wg_m = 1, wg_n = 1;
+};
+GemmKernel gemm_kernel(const ncnn::VulkanDevice* device, uint64_t m, uint64_t n, uint64_t k, bool emulate);
 struct FlashAttentionTile
 {
     int m = 0, n = 0, k = 0, subgroup = 0;

@@ -416,6 +416,23 @@ void prepare_transformer_graph(std::string& error, MemoryGraph& graph, bool roug
     }
 }
 
+// Select only one-input projections with a transposed constant B and no bias.
+void select_bf16_projections(MemoryGraph& graph, const char* type)
+{
+    for (auto& node : graph.nodes)
+    {
+        if (!row_gemm(node) || node.inputs.size() != 1 || node.outputs.size() != 1
+            || parameter_enabled(node, 18) || parameter_enabled(node, 31))
+            continue;
+        const auto equals = [&](int key, const char* value) {
+            const auto it = node.parameters.find(key);
+            return it != node.parameters.end() && it->second == value;
+        };
+        if (equals(3, "1") && equals(5, "1") && equals(6, "1") && equals(10, "-1"))
+            node.type = type;
+    }
+}
+
 std::string graph_param(const MemoryGraph& graph)
 {
     std::ostringstream out;

@@ -2913,6 +2913,10 @@ public:
             const uint64_t physical = layout_.buffer_memory_bytes(error, capacity, BufferKind::Storage);
             if (!error.empty())
                 return false;
+            // A smaller limit may change the capacity search or its alignment.
+            // Only reuse a placement when all blocks fit on the first attempt.
+            if (physical > remaining || physical < capacity || physical % alignment)
+                fixed_limit_ = true;
             if (physical <= remaining)
             {
                 allocated_ += physical;
@@ -2930,9 +2934,14 @@ public:
     {
         return allocated_;
     }
+    uint64_t slack() const
+    {
+        return fixed_limit_ ? 0 : limit_ - allocated_;
+    }
 
 private:
     uint64_t limit_, allocated_ = 0, free_ = 0;
+    bool fixed_limit_ = false;
     const AllocationLayout& layout_;
 };
 struct StreamRange
@@ -3133,8 +3142,9 @@ WeightMemoryUsage plan_weight_memory(std::string& error, const std::vector<Weigh
             upload_payload = upload_memory = 0;
     }
     result.device_resident = device.allocated();
-
     result.host_resident = host.allocated();
+    result.device_slack = device.slack();
+    result.host_slack = host.slack();
 
     if (fully_resident)
     {

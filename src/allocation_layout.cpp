@@ -56,6 +56,62 @@ FlashAttentionTile flash_attention_tile(const ncnn::VulkanDevice* device, bool b
     return tile;
 }
 
+// Use the same tile and shared-memory limits for the memory plan and the packed shader.
+GemmKernel gemm_kernel(const ncnn::VulkanDevice* device, uint64_t raw_m, uint64_t raw_n, uint64_t raw_k, bool emulate)
+{
+    const auto& kernel_info = device->info;
+    if (!emulate && (!supports_native_bf16_cooperative_matrix(kernel_info) || kernel_info.vendor_id() == 0x5143))
+        return {};
+    const int m0 = static_cast<int>(raw_m ? raw_m : 1024), n0 = static_cast<int>(raw_n ? raw_n : 1024),
+              k0 = static_cast<int>(raw_k ? raw_k : 1024);
+    int m = 0, n = 0, k = 0, subgroup = 0;
+    VkComponentTypeKHR accumulator = VK_COMPONENT_TYPE_FLOAT32_KHR;
+    kernel_info.get_optimal_cooperative_matrix_mnk(m0, n0, k0, emulate ? VK_COMPONENT_TYPE_FLOAT16_KHR : VK_COMPONENT_TYPE_BFLOAT16_KHR,
+        VK_COMPONENT_TYPE_FLOAT32_KHR, VK_SCOPE_SUBGROUP_KHR, m, n, k, subgroup, accumulator);
+    if (m && !emulate && accumulator != VK_COMPONENT_TYPE_FLOAT32_KHR)
+        return {};
+    if (m <= 0 || n <= 0 || k <= 0 || subgroup <= 0
+        || (kernel_info.support_VK_KHR_cooperative_matrix() && ((m != 4 && m % 8) || n % 8 || k % 8))
+        || (emulate && (m % 4 || n % 4 || k % 4)))
+        return {};
+    int sm = std::min(1 + (m0 - 1) / m, 2), sn = std::min(1 + (n0 - 1) / n, 2),
+        sk = std::min(1 + (k0 - 1) / k, 2);
+    int wm = std::min(1 + (m0 - 1) / (m * sm), 2), wn = std::min(1 + (n0 - 1) / (n * sn), 2);
+    const uint64_t a = 8ull * std::max(m * (k / 4), k * (m / 4));
+    const uint64_t b = 8ull * std::max(k * (n / 4), n * (k / 4));
+    const uint64_t c = (emulate ? 4ull : 2ull) * m * n;
+    const auto subgroup_ops = kernel_info.support_subgroup_ops();
+    for (;;)
+    {
+        uint64_t shared = a * wm * sm * sk + b * wn * sn * sk + c * wm * wn * sm * sn;
+        if (emulate)
+        {
+            shared += 4ull * (m * sm * wm + n * sn * wn + 1);
+            if (subgroup_ops & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT)
+                shared += 16ull * wm * wn;
+        }
+        const uint32_t invocations = static_cast<uint32_t>(subgroup * wm * wn);
+        if (shared <= kernel_info.max_shared_memory_size()
+            && invocations <= kernel_info.max_workgroup_invocations()
+            && invocations <= kernel_info.max_workgroup_size_x()
+            && static_cast<uint32_t>(wm * wn) <= kernel_info.max_compute_workgroup_subgroups())
+            break;
+        if (sk > 1)
+            sk = 1;
+        else if (wn > 1)
+            wn = 1;
+        else if (wm > 1)
+            wm = 1;
+        else if (sn > 1)
+            sn = 1;
+        else if (sm > 1)
+            sm = 1;
+        else
+            return {};
+    }
+    return { m, n, k, subgroup, sm, sn, sk, wm, wn };
+}
+
 AllocationLayout query_allocation_layout(const ncnn::VulkanDevice* device, bool bf16, bool scaled_fp16)
 {
     AllocationLayout result;
@@ -117,52 +173,11 @@ AllocationLayout query_allocation_layout(const ncnn::VulkanDevice* device, bool 
     {
         if (!cooperative && !emulate)
             return {};
-        const auto& kernel_info = device->info;
-        const int m0 = static_cast<int>(raw_m ? raw_m : 1024), n0 = static_cast<int>(raw_n ? raw_n : 1024),
-                  k0 = static_cast<int>(raw_k ? raw_k : 1024);
-        int m = 0, n = 0, k = 0, subgroup = 0;
-        VkComponentTypeKHR accumulator;
-        kernel_info.get_optimal_cooperative_matrix_mnk(m0, n0, k0, emulate ? VK_COMPONENT_TYPE_FLOAT16_KHR : VK_COMPONENT_TYPE_BFLOAT16_KHR,
-            VK_COMPONENT_TYPE_FLOAT32_KHR, VK_SCOPE_SUBGROUP_KHR, m, n, k, subgroup, accumulator);
-        if (!m || (kernel_info.support_VK_KHR_cooperative_matrix() && ((m != 4 && m % 8) || n % 8 || k % 8))
-            || (emulate && (m % 4 || n % 4 || k % 4)))
+        const auto tile = gemm_kernel(device, raw_m, raw_n, raw_k, emulate);
+        if (!tile.m)
             return {};
-        int sm = std::min((m0 + m - 1) / m, 2), sn = std::min((n0 + n - 1) / n, 2),
-            sk = std::min((k0 + k - 1) / k, 2);
-        int wm = std::min((m0 + m * sm - 1) / (m * sm), 2), wn = std::min((n0 + n * sn - 1) / (n * sn), 2);
-        const uint64_t a = 8ull * std::max(m * (k / 4), k * (m / 4));
-        const uint64_t b = 8ull * std::max(k * (n / 4), n * (k / 4));
-        const uint64_t c = (emulate ? 4ull : 2ull) * m * n;
-        const auto subgroup_ops = kernel_info.support_subgroup_ops();
-        for (;;)
-        {
-            uint64_t shared = a * wm * sm * sk + b * wn * sn * sk + c * wm * wn * sm * sn;
-            if (emulate)
-            {
-                shared += 4ull * (m * sm * wm + n * sn * wn + 1);
-                if (subgroup_ops & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT)
-                    shared += 16ull * wm * wn;
-            }
-            const uint32_t invocations = static_cast<uint32_t>(subgroup * wm * wn);
-            if (shared <= kernel_info.max_shared_memory_size()
-                && invocations <= kernel_info.max_workgroup_invocations()
-                && invocations <= kernel_info.max_workgroup_size_x()
-                && static_cast<uint32_t>(wm * wn) <= kernel_info.max_compute_workgroup_subgroups())
-                break;
-            if (sk > 1)
-                sk = 1;
-            else if (wn > 1)
-                wn = 1;
-            else if (wm > 1)
-                wm = 1;
-            else if (sn > 1)
-                sn = 1;
-            else if (sm > 1)
-                sm = 1;
-            else
-                return {};
-        }
-        return {static_cast<uint64_t>(m * sm * wm), static_cast<uint64_t>(n * sn * wn), static_cast<uint64_t>(k), emulate};
+        return { uint64_t(tile.m) * tile.sg_m * tile.wg_m, uint64_t(tile.n) * tile.sg_n * tile.wg_n,
+            uint64_t(tile.k), emulate };
     };
     auto cache = std::make_shared<std::map<std::pair<uint64_t, BufferKind>, uint64_t>>();
     result.memory_requirement = [device, cache](std::string& resource_error, uint64_t bytes, BufferKind kind) -> uint64_t

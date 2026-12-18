@@ -284,6 +284,7 @@ static MemoryPlan::Stage place_stage(std::string& error, Component component, St
         // Tier limits change the workspace only when the residency of a
         // retained FFN binding changes. Reuse each distinct graph replay.
         std::map<std::vector<bool>, StageResources> traces;
+        uint64_t device_slack = 0, host_slack = 0;
         const auto make = [&](uint64_t dev, uint64_t host, bool resident)
         {
             auto placement_info = plan_weight_memory(error, weights, {}, layout, dev, host, resident);
@@ -315,6 +316,8 @@ static MemoryPlan::Stage place_stage(std::string& error, Component component, St
             if (!error.empty())
                 return StageMemory {};
             auto memory = placement(placement_info, resources, !resident, available.shared_heap);
+            device_slack = placement_info.device_slack;
+            host_slack = placement_info.host_slack;
             memory.vram_weight_limit = dev;
             memory.host_weight_limit = host;
             memory.ffn_rows = cap;
@@ -375,6 +378,12 @@ static MemoryPlan::Stage place_stage(std::string& error, Component component, St
             const uint64_t device_deficit = std::max(shared, plan.vram > vram_budget ? plan.vram - vram_budget : 0);
             const uint64_t host_deficit = std::max(plan.ram > ram_budget ? plan.ram - ram_budget : 0,
                 plan.host_visible > available.host_visible_available ? plan.host_visible - available.host_visible_available : 0);
+            // While both tiers keep the same blocks, the deficits stay constant.
+            // Skip whole retries so the first changed placement uses the original limits.
+            const uint64_t skip = std::min(device_deficit ? device_slack / device_deficit : UINT64_MAX,
+                host_deficit ? host_slack / host_deficit : UINT64_MAX);
+            device_limit -= skip * device_deficit;
+            host_limit -= skip * host_deficit;
             const uint64_t next_device = device_limit - std::min(device_limit, device_deficit);
             const uint64_t next_host = host_limit - std::min(host_limit, host_deficit);
             if (device_limit == next_device && host_limit == next_host)

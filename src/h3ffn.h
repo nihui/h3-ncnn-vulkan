@@ -32,5 +32,6 @@ struct FfnWeightLayout
 bool supports_native_bf16_cooperative_matrix(const ncnn::GpuInfo& info);
 FfnWeightLayout ffn_weight_layout(const ncnn::VulkanDevice* device, const ncnn::Option& opt,
     int rows, int k, int n, bool gate, bool live, bool scaled_fp16);
-bool register_h3ffn(ncnn::Net& net);
+class Bf16Reader;
+bool register_h3ffn(ncnn::Net& net, Bf16Reader* reader = nullptr);
 }

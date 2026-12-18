@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "h3ffn.h"
+#include "bf16_reader.h"
+#include "direct_weight.h"
+#include "packed_bf16.h"
 #include "h3ffn_shaders.h"
 
 #include <command.h>
@@ -277,11 +280,22 @@ struct Weight
     WeightLayout layout = WeightLayout::Rows;
 };
 
-bool load_weight(Weight& weight, const ncnn::ModelBin& mb, int k, int n, bool scaled_fp16 = false, int threads = 1)
+bool load_weight(Weight& weight, const ncnn::ModelBin& mb, int k, int n, bool scaled_fp16 = false,
+    int threads = 1, const Bf16Reader* reader = nullptr)
 {
     if (k <= 0 || n <= 0 || uint64_t(k) * n > std::numeric_limits<int>::max())
         return false;
-    const auto source = mb.load(k * n, 0);
+    ncnn::Mat source;
+    if (reader && !reader->read_weight(source, k * n))
+        return false;
+    if (source.empty())
+        source = mb.load(k * n, 0);
+    else if (source.elembits() == 16)
+    {
+        weight.layout = WeightLayout::Rows;
+        weight.host = source;
+        return true;
+    }
     if (source.empty() || source.elembits() != 32)
         return false;
     weight.layout = WeightLayout::Rows;
@@ -304,7 +318,8 @@ bool load_weight(Weight& weight, const ncnn::ModelBin& mb, int k, int n, bool sc
     return !weight.host.empty();
 }
 
-bool prepare_weight(Weight& weight, const Projection& projection, int k, int n, int padded_n, bool gate, int threads)
+bool prepare_weight(Weight& weight, const Projection& projection, int k, int n, int padded_n, bool gate, int threads,
+    ncnn::VkAllocator* allocator = nullptr)
 {
     const int banks = gate ? 2 : 1;
     if (k <= 0 || n <= 0 || padded_n < n || padded_n % 4)
@@ -325,8 +340,8 @@ bool prepare_weight(Weight& weight, const Projection& projection, int k, int n, 
             && weight.fragment_k == projection.fragment_k && weight.packed_columns == padded_n;
     if (weight.host.w != banks * k * n)
         return false;
-    ncnn::Mat packed(banks * k * padded_n, size_t(2u));
-    if (packed.empty())
+    ncnn::Mat packed;
+    if (!create_packed_weight(packed, weight.device, int(elements), allocator))
         return false;
     const unsigned short* src = weight.host;
     unsigned short* dst = packed;
@@ -365,7 +380,14 @@ bool prepare_weight(Weight& weight, const Projection& projection, int k, int n, 
             column_scales[row] = emin - 127 - scale >= -14 ? scale : unscaled;
         }
     }
-    if (projection.layout == WeightLayout::Cooperative)
+    if (allocator && projection.layout == WeightLayout::Cooperative && !projection.scaled_fp16
+        && padded_n == packed_columns(n, projection.tile_n))
+    {
+        const int fn = projection.fragment_n, fk = projection.fragment_k;
+        const Bf16PackLayout layout { fn, fk, projection.tile_n / fn, 1, 1 };
+        pack_bf16_transposed(src, dst, n, k, layout, threads, banks);
+    }
+    else if (projection.layout == WeightLayout::Cooperative)
     {
         const int fn = projection.fragment_n, fk = projection.fragment_k;
         const int bn = projection.tile_n;
@@ -500,7 +522,7 @@ struct FFNWeights
 class H3FFN : public ncnn::Layer
 {
 public:
-    explicit H3FFN(const ncnn::Option& opt) : opt_(opt)
+    explicit H3FFN(const ncnn::Option& opt, Bf16Reader* reader = nullptr) : opt_(opt), reader_(reader)
     {
         one_blob_only = true;
         support_vulkan = true;
@@ -537,7 +559,7 @@ public:
         const auto load = [&](FFNWeights& weights, int k, int n, bool scaled_fp16 = false)
         {
             const int rank = weights.rank;
-            return load_weight(weights.base, mb, k, n, scaled_fp16, threads)
+            return load_weight(weights.base, mb, k, n, scaled_fp16, threads, reader_)
                 && (!rank || (load_weight(weights.low, mb, k, rank)
                     && load_weight(weights.high, mb, rank, n)));
         };
@@ -567,6 +589,13 @@ public:
             if (!pack_a_ && !create_projections(false, false))
                 return -1;
         }
+#ifdef H3_PACKED_BF16
+        pack_on_upload_ = reader_ && opt.lightmode && opt.use_weights_in_disk && !up_.rank && !down_.rank
+            && up_projection_.layout == WeightLayout::Cooperative && down_projection_.layout == WeightLayout::Cooperative
+            && !up_projection_.scaled_fp16 && !down_projection_.scaled_fp16;
+        if (pack_on_upload_)
+            return 0;
+#endif
         const int threads = std::clamp(opt.num_threads, 1, 8);
         for (int i = 0; i < 2; i++)
         {
@@ -603,14 +632,30 @@ public:
         const auto limit = vkdev->info.physicalDeviceProperties().limits.maxStorageBufferRange;
         for (auto* group : { &up_, &down_ })
         {
+            if (pack_on_upload_)
+            {
+                const bool up = group == &up_;
+                const int k = up ? width_ : hidden_;
+                const int n = up ? hidden_ : width_;
+                if (!prepare_weight(group->base, up ? up_projection_ : down_projection_, k, n, n, up,
+                        std::clamp(opt.num_threads, 1, 8), opt.blob_vkallocator))
+                    return -100;
+            }
             Weight* weights[] = { &group->base, &group->low, &group->high };
             for (int j = 0; j < (group->rank ? 3 : 1); j++)
             {
                 auto& weight = *weights[j];
                 if (weight.host.empty() || weight.host.total() * weight.host.elemsize > limit)
                     return -1;
-                cmd.record_upload(weight.host, weight.device, opt);
-                if (weight.device.empty() || weight.device.elembits() != 16)
+                if (!weight.device.empty() && weight.host.data == weight.device.mapped_ptr())
+                {
+                    if (!finish_packed_weight(weight.device))
+                        return -100;
+                }
+                else
+                    cmd.record_upload(weight.host, weight.device, opt);
+                if (weight.device.empty() || weight.device.elembits() != 16
+                    || (pack_on_upload_ && !uploaded_weight(weight.device)))
                     return -100;
                 if (!weight.scales.empty())
                 {
@@ -810,8 +855,10 @@ private:
     }
 
     const ncnn::Option& opt_;
+    const Bf16Reader* reader_;
     int width_ = 0, hidden_ = 0, tile_rows_ = 0, keep_ = 0;
     bool scaled_fp16_ = true;
+    bool pack_on_upload_ = false;
     FFNWeights up_, down_;
     Projection up_projection_, down_projection_, low_[2];
     std::unique_ptr<ncnn::Pipeline> pack_a_;
@@ -833,8 +880,16 @@ FfnWeightLayout ffn_weight_layout(const ncnn::VulkanDevice* device, const ncnn::
         tile.packed_a ? tile.m * tile.sg_m * tile.wg_m : 0, tile.scaled_fp16 };
 }
 
-bool register_h3ffn(ncnn::Net& net)
+bool register_h3ffn(ncnn::Net& net, Bf16Reader* reader)
 {
+    if (reader)
+    {
+        const auto create = [](void* userdata) -> ncnn::Layer* {
+            auto* weights = static_cast<Bf16Reader*>(userdata);
+            return new H3FFN(weights->net.opt, weights);
+        };
+        return net.register_custom_layer("H3FFN", create, nullptr, reader) == 0;
+    }
     return net.register_custom_layer("H3FFN", create_ffn, nullptr, &net) == 0;
 }
 }

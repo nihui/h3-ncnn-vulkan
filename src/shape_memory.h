@@ -202,6 +202,8 @@ struct WeightMemoryUsage
 {
     uint64_t device_resident = 0;
     uint64_t host_resident = 0;
+    uint64_t device_slack = 0;
+    uint64_t host_slack = 0;
     uint64_t packed_payload = 0;
     uint64_t disk_payload = 0;
     uint64_t loading_host_peak = 0;

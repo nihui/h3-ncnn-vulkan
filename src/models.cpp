@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "models.h"
+#include "bf16_reader.h"
 #include "runtime.h"
 #include "lora.h"
 #include "reference_kv.h"
@@ -16,6 +17,8 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <thread>
 
 namespace h3
@@ -167,9 +170,19 @@ ncnn::Net* H3ModelSet::prepare(std::string& error, Component component)
             return nullptr;
     }
 
+    const char* mode = std::getenv("H3_KEEP_BF16");
+    bool keep_bf16 = !mode || std::strcmp(mode, "0") != 0;
     for (int attempt = 0; ; attempt++)
     {
-        auto net = load(error, component, plan, available.disk_directory);
+        auto net = load(error, component, plan, available, keep_bf16);
+        if (!net && weights_)
+        {
+            // The weight allocator releases its blocks with the net, not with individual layers.
+            std::fprintf(stderr, "retrying %s with the standard loader\n", model_path(component));
+            keep_bf16 = false;
+            error.clear();
+            net = load(error, component, plan, available, false);
+        }
         if (!net)
             return nullptr;
 
@@ -211,11 +224,11 @@ ncnn::Net* H3ModelSet::prepare(std::string& error, Component component)
 }
 
 std::unique_ptr<ncnn::Net> H3ModelSet::load(std::string& error, Component component, const StageMemory& plan,
-    const std::string& disk_directory)
+    const MemorySnapshot& available, bool keep_bf16)
 {
+    weights_.reset();
     const bool bf16 = model_bf16(component);
     const std::string path = directory_ + "/" + model_path(component);
-    std::fprintf(stderr, "loading %s\n", model_path(component));
     auto net = std::make_unique<ncnn::Net>();
     net->set_vulkan_device(gpu_);
     if ((component == Component::AudioEncoder || component == Component::AudioDecoder) && !register_snake_layer(*net))
@@ -238,13 +251,38 @@ std::unique_ptr<ncnn::Net> H3ModelSet::load(std::string& error, Component compon
         net->opt.weight_device_memory_limit = static_cast<size_t>(plan.vram_weight_limit);
         net->opt.weight_host_memory_limit = static_cast<size_t>(plan.host_weight_limit);
         if (plan.disk_weights)
-            net->set_weight_file_directory(disk_directory.c_str());
+            net->set_weight_file_directory(available.disk_directory.c_str());
     }
     const bool transformer = component == Component::TransformerCore || component == Component::ReferenceTransformerCore;
+    const char* projection = nullptr;
+#if !__BIG_ENDIAN__
+    const auto& info = device()->info;
+    if (keep_bf16 && bf16 && (transformer || component == Component::Text) && !lora_
+        && net->opt.use_cooperative_matrix && info.support_cooperative_matrix()
+        && info.vendor_id() != 0x5143 && supports_native_bf16_cooperative_matrix(info))
+    {
+        weights_ = std::make_unique<Bf16Reader>(*net);
+        if (component == Component::Text)
+        {
+            if (!register_bf16_gemm(*weights_))
+                return nullptr;
+            projection = "H3Bf16Gemm";
+        }
+#ifdef H3_PACKED_BF16
+        if (transformer)
+        {
+            if (!register_bf16_packed_gemm(*weights_))
+                return nullptr;
+            projection = "H3Bf16PackedGemm";
+        }
+#endif
+    }
+#endif
+    std::fprintf(stderr, "loading %s%s\n", model_path(component), weights_ ? " (direct BF16)" : "");
     const bool rough = cache_ && transformer;
     const std::string param = path + ".ncnn.param";
     int load_result;
-    if (transformer || (lora_ && lora_->live(component)))
+    if (transformer || weights_ || (lora_ && lora_->live(component)))
     {
         const auto core = read_memory_graph(error, param);
         if (!core)
@@ -255,7 +293,7 @@ std::unique_ptr<ncnn::Net> H3ModelSet::load(std::string& error, Component compon
             auto* attention = memory_plan_.native_attention ? nullptr : attention_.get();
             if (attention && !attention->pipeline(false, attention->unpack_heads))
                 attention = nullptr;
-            if (!register_transformer_tiles(*net, attention))
+            if (!register_transformer_tiles(*net, attention, weights_.get()))
             {
                 error = "cannot register transformer tiles";
                 return nullptr;
@@ -275,6 +313,8 @@ std::unique_ptr<ncnn::Net> H3ModelSet::load(std::string& error, Component compon
             error = "cannot register the transformer K/V cache layer";
             return nullptr;
         }
+        if (projection)
+            select_bf16_projections(graph, projection);
         load_result = net->load_param_mem(graph_param(graph).c_str());
     }
     else
@@ -292,8 +332,21 @@ std::unique_ptr<ncnn::Net> H3ModelSet::load(std::string& error, Component compon
             return nullptr;
         }
     }
-    if (lora_ ? !lora_->load_model(error, *net, component, path + ".ncnn.bin")
-              : net->load_model((path + ".ncnn.bin").c_str()) != 0)
+    const auto load_weights = [&](const std::string& file)
+    {
+        if (lora_)
+            return lora_->load_model(error, *net, component, file);
+        if (weights_)
+        {
+            // On a shared heap device weights count against RAM too.
+            const uint64_t budget = std::min(memory_plan_.ram_budget, available.ram_available);
+            const uint64_t load_ram = plan.load_ram + (available.shared_heap ? plan.vram_weights : 0);
+            const uint64_t read_ahead = transformer && plan.paged && budget > load_ram ? budget - load_ram : 0;
+            return weights_->load(file.c_str(), read_ahead) == 0;
+        }
+        return net->load_model(file.c_str()) == 0;
+    };
+    if (!load_weights(path + ".ncnn.bin"))
     {
         if (error.empty())
             error = "cannot load " + path + ".ncnn.bin";
@@ -309,6 +362,7 @@ void H3ModelSet::release()
         return;
 
     net_.reset();
+    weights_.reset();
     released_ = true;
     if (cache_ && (loaded_ == Component::TransformerCore || loaded_ == Component::ReferenceTransformerCore))
         cache_->clear();

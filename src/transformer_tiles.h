@@ -11,9 +11,10 @@ class Net;
 
 namespace h3
 {
+class Bf16Reader;
 struct AttentionKernels;
 constexpr int kTransformerTileRows = 1024;
-bool register_transformer_tiles(ncnn::Net& net, AttentionKernels* kernels = nullptr);
+bool register_transformer_tiles(ncnn::Net& net, AttentionKernels* kernels = nullptr, Bf16Reader* reader = nullptr);
 
 inline std::string tile_input_name(const std::string& layer, size_t index)
 {

@@ -363,6 +363,18 @@ Usage: h3-ncnn-vulkan [options]
 | `.webm` | VP9 4:2:0 | Opus, 48 kHz |
 | `.mkv` | Lossless VP9 RGB 4:4:4 | FP32 PCM, 32 kHz |
 
+### BF16 weight loading
+
+H3 automatically loads eligible text encoder and DiT weights directly in BF16 on supported
+Vulkan devices with native BF16 cooperative matrices and a little-endian host. LoRA and
+unsupported devices use the standard loader. If direct loading fails, H3 retries that
+component with the standard loader. Set `H3_KEEP_BF16=0` to disable direct loading.
+
+The loader reads the original model files. Text encoder projections bind the uploaded BF16
+weight as a second input. H3FFN can read its BF16 weights directly. With the bundled static
+ncnn, eligible DiT projections also pack BF16 weights for the original constant-B Gemm
+shader. System or shared ncnn builds retain the standard DiT Gemm loader.
+
 ## Build from Source
 
 1. Initialize the submodules in the source checkout.
