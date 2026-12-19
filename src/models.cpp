@@ -173,9 +173,15 @@ ncnn::Net* H3ModelSet::prepare(std::string& error, Component component)
         if (!net)
             return nullptr;
 
-        const auto after_upload = plan.vram ? query_memory(error, device()) : MemorySnapshot {};
+        auto after_upload = plan.vram ? query_memory(error, device()) : MemorySnapshot {};
         if (!error.empty())
             return nullptr;
+        if (after_upload.device_usage_unknown)
+        {
+            // Usage cannot be read back, so charge the planned device-local weights.
+            after_upload.device_usage = plan.vram_weights;
+            after_upload.vram_available -= std::min(after_upload.vram_available, plan.vram_weights);
+        }
         if (!plan.vram || check_stage_workspace(error, memory_plan_, component, plan, after_upload))
         {
             loaded_ = component;
