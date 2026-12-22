@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <charconv>
 #include <cstdio>
+#include <cstdlib>
 #include <limits>
 #include <string_view>
 
@@ -268,6 +269,9 @@ int main(int argc, char** argv)
         print_usage();
         return argc == 1 ? 1 : 0;
     }
+#if defined(__APPLE__)
+    setenv("NCNN_VULKAN_DRIVER", "@executable_path/libMoltenVK.dylib", 0);
+#endif
     h3::RuntimeConfig config;
     h3::GenerateRequest request;
     std::string error;

@@ -64,6 +64,20 @@ Download the Linux x86-64 (glibc 2.28 or newer), macOS universal (Apple silicon 
 
 The release workflow builds all three packages from source and collects them in a draft release. [Release workflow](.github/workflows/release.yml)
 
+### Vulkan driver on macOS
+
+The macOS ZIP includes [MetalVulkan](https://github.com/metalsharp/MetalVulkan/releases) as `libMoltenVK.dylib` next to the executable. The bundled driver requires macOS 15 or later.
+
+To use another driver such as [MoltenVK](https://github.com/KhronosGroup/MoltenVK/releases), set `NCNN_VULKAN_DRIVER` to the absolute path of a compatible `.dylib` for your Mac. This example switches drivers for one run.
+
+```shell
+NCNN_VULKAN_DRIVER="/path/to/libMoltenVK.dylib" ./h3-ncnn-vulkan \
+    -p "A red ceramic teapot slowly rotates on a pale oak table in daylight." \
+    -s 384,256 -f 56 -o teapot.webm
+```
+
+If you have set `VK_ICD_FILENAMES` or `VK_DRIVER_FILES`, unset them first. ncnn checks those variables before `NCNN_VULKAN_DRIVER`. To return to the bundled driver after exporting `NCNN_VULKAN_DRIVER`, run `unset NCNN_VULKAN_DRIVER`.
+
 ### prepare model files
 
 Place the downloaded `models/` directory next to `h3-ncnn-vulkan` (`h3-ncnn-vulkan.exe` on Windows). Run the examples from the package root. To use the command as written, add the package root to your `PATH` in the current shell:
@@ -391,7 +405,7 @@ The standard CMake install puts the executable in `build/package/bin/`. The rele
 
 The build requires a C/C++ compiler, CMake, Git, Ninja, Make, NASM, diffutils, Perl and Vulkan development headers. CMake builds ncnn and the static media libraries from the pinned submodules under `src/`. RTTI and C++ exceptions are disabled by default (`NCNN_DISABLE_RTTI=ON`, `NCNN_DISABLE_EXCEPTION=ON`).
 
-On Windows, use MSYS2 UCRT64 with GCC, CMake, Ninja, Make, NASM, diffutils and Perl for the bundled build. On macOS, pass `-DVulkan_LIBRARY=/path/to/libMoltenVK.a` to link MoltenVK.
+On Windows, use MSYS2 UCRT64 with GCC, CMake, Ninja, Make, NASM, diffutils and Perl for the bundled build. On macOS, place MetalVulkan's `libMoltenVK.dylib` in `build/package/bin/` or [select a driver at runtime](#vulkan-driver-on-macos).
 
 Use `-DUSE_SYSTEM_NCNN=ON` for an installed ncnn with Vulkan and batch support. Select system image libraries with `USE_SYSTEM_JPEG`, `USE_SYSTEM_PNG`, `USE_SYSTEM_WEBP` or `USE_SYSTEM_ZLIB`. System PNG uses system zlib. For prebuilt static codecs, set `H3_MEDIA_PREFIX` to the installation prefix.
 
