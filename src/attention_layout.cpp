@@ -28,8 +28,10 @@ void create_attention_layout(AttentionKernels& kernels, const ncnn::VulkanDevice
     for (unsigned mode = CopyHeads; mode <= MergeHeads; mode++)
     {
         auto pipeline = std::make_unique<ncnn::Pipeline>(device);
-        std::vector<ncnn::vk_specialization_type> specs(1);
+        std::vector<ncnn::vk_specialization_type> specs(3);
         specs[0].u32 = mode;
+        specs[1].u32 = kDiTHeads;
+        specs[2].u32 = kDiTHeadWidth;
         pipeline->set_local_size_xyz(16, 4, 1);
         if (pipeline->create(spirv.data(), spirv.size() * sizeof(uint32_t), specs)
             || pipeline->local_size_x() != 16 || pipeline->local_size_y() != 4 || pipeline->local_size_z() != 1
@@ -46,7 +48,11 @@ void create_attention_layout(AttentionKernels& kernels, const ncnn::VulkanDevice
         return;
     auto pipeline = std::make_unique<ncnn::Pipeline>(device);
     pipeline->set_local_size_xyz(16, 4, 1);
-    if (pipeline->create(spirv.data(), spirv.size() * sizeof(uint32_t), {})
+    std::vector<ncnn::vk_specialization_type> specs(3);
+    specs[0].i = kDiTHeads;
+    specs[1].i = kDiTHeadWidth;
+    specs[2].i = kDiTRotaryWidth;
+    if (pipeline->create(spirv.data(), spirv.size() * sizeof(uint32_t), specs)
         || pipeline->local_size_x() != 16 || pipeline->local_size_y() != 4 || pipeline->local_size_z() != 1
         || pipeline->shader_info().binding_count != 4 || pipeline->shader_info().push_constant_count != 3)
         return;

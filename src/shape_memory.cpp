@@ -9,6 +9,7 @@
 #include <mat.h>
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <limits>
@@ -256,35 +257,60 @@ struct FfnWeightSizes
     uint64_t scales;
     uint64_t conversion_row_alignment;
     uint64_t hidden_row_alignment;
-    bool cm2;
     bool cooperative;
 };
 
-FfnWeightSizes ffn_weight_sizes(std::string& error, const AllocationLayout& layout,
-    int rows, uint64_t k, uint64_t n, ProjectionKind kind, uint64_t rank)
+FfnWeightSizes projection_sizes(std::string& error, const FfnWeightLayout& weight,
+    uint64_t k, uint64_t n, uint64_t rank, uint64_t banks)
 {
-    const bool gate = kind == ProjectionKind::Gate;
     const uint64_t stride = aligned_memory_bytes(error, rank, 4);
-    const uint64_t banks = gate ? 2 : 1;
-    const auto columns = [&](uint64_t width, ProjectionKind projection, bool live)
+    if (weight.columns <= 0 || uint64_t(weight.columns) < n || uint64_t(weight.adapter_columns) < stride)
     {
-        if (width <= INT32_MAX && k <= INT32_MAX && rows > 0)
-        {
-            const auto weight = layout.ffn
-                ? ffn_weight_layout(*layout.ffn, rows, int(k), int(width), projection, live)
-                : FfnWeightLayout { int(width), 0 };
-            if (weight.columns > 0 && uint64_t(weight.columns) >= width)
-                return weight;
-        }
         error = "invalid FFN weight dimensions";
-        return FfnWeightLayout {};
-    };
-    const auto base = columns(n, kind, rank != 0);
-    const uint64_t low = rank ? columns(stride, ProjectionKind::Adapter, false).columns : 0;
-    return { { multiply(error, multiply(error, banks, base.columns), k), multiply(error, low, k),
+        return {};
+    }
+    const uint64_t columns = banks * weight.columns;
+    return { { multiply(error, columns, k), multiply(error, weight.adapter_columns, k),
                  multiply(error, multiply(error, banks, n), stride) },
-        base.scaled_fp16 ? banks * base.columns : 0, uint64_t(base.conversion_row_alignment),
-        uint64_t(base.hidden_row_alignment), base.cm2, base.cooperative };
+        weight.scaled_fp16 ? columns : 0, uint64_t(weight.conversion_row_alignment),
+        uint64_t(weight.hidden_row_alignment), weight.cooperative };
+}
+
+FfnWeightSizes linear_weight_sizes(std::string& error, const AllocationLayout& layout, const MemoryNode& node)
+{
+    const int64_t k = node.integer(error, 9), n = node.integer(error, 8), rows = node.integer(error, 0);
+    if (k <= 0 || k > INT32_MAX || n <= 0 || n > INT32_MAX || rows <= 0 || rows > INT32_MAX)
+    {
+        error = "invalid linear projection dimensions";
+        return {};
+    }
+    const auto weight = layout.ffn ? linear_weight_layout(*layout.ffn, rows, k, n, node.integer(error, 1) != 0)
+                                   : FfnWeightLayout { int(n) };
+    return projection_sizes(error, weight, k, n, 0, 1);
+}
+
+std::array<FfnWeightSizes, 2> ffn_weight_sizes(std::string& error, const AllocationLayout& layout, const MemoryNode& node)
+{
+    const int64_t width = node.integer(error, 0), hidden = node.integer(error, 1), rows = node.integer(error, 2, 1024);
+    const int64_t up = node.integer(error, 3), down = node.integer(error, 4);
+    if (width <= 0 || width > INT32_MAX || hidden <= 0 || hidden > INT32_MAX || rows <= 0 || rows > INT32_MAX
+        || up < 0 || up > INT32_MAX - 3 || down < 0 || down > INT32_MAX - 3)
+    {
+        error = "invalid FFN weight dimensions";
+        return {};
+    }
+    std::array<FfnWeightLayout, 2> weights;
+    if (layout.ffn)
+        weights = ffn_weight_layout(*layout.ffn, rows, width, hidden, up, down);
+    else
+    {
+        weights[0].columns = int(hidden);
+        weights[1].columns = int(width);
+        weights[0].adapter_columns = (int(up) + 3) / 4 * 4;
+        weights[1].adapter_columns = (int(down) + 3) / 4 * 4;
+    }
+    return { projection_sizes(error, weights[0], width, hidden, up, 2),
+        projection_sizes(error, weights[1], hidden, width, down, 1) };
 }
 
 class GraphReplay
@@ -1158,7 +1184,7 @@ private:
         const int queries = int(q.dimensions[1]), keys = int(k.dimensions[1]), heads = int(q.dimensions[2]);
         const bool flash = layout_.bf16 && layout_.flash_output_limit && q.dimensions[0] % 8 == 0
             && v.dimensions[0] % 8 == 0 && v.dimensions[0] <= layout_.flash_output_limit;
-        if (node.type == "H3AttentionTiles" && layout_.direct_attention.tile
+        if (node.type == "H3AttentionTiles" && layout_.attention
             && std::all_of(input.begin(), input.end(), [](const MemoryShape& s)
             {
                 return direct_attention_plane(s.dimensions[0], s.dimensions[2], s.batch, s.scalar_bytes, s.packing);
@@ -1191,7 +1217,7 @@ private:
                     for (uint64_t rows : { prefix, request_.kv_cached_audio })
                         for (const auto* tensor : { &k, &v })
                         {
-                            const bool pack1 = layout_.direct_attention.unpack_heads || (layout_.direct_attention.pack_kv && tensor->packing == 1);
+                            const bool pack1 = layout_.attention_config.unpack() || (layout_.attention->pack_keys_values() && tensor->packing == 1);
                             planes.push_back(plane(rows, pack1 ? 1 : 4));
                         }
                 }
@@ -1199,25 +1225,23 @@ private:
                     || !storage_buffer_fits(error, layout_, v.storage_bytes(error), node.name + " value cache crop"))
                     return;
             }
-            std::vector<int> groups;
-            auto limits = planes.size() == 4 && valid_keys >= 64 && layout_.optimized_attention.tile
-                ? layout_.optimized_attention : layout_.direct_attention;
-            if (!attention_head_groups(planes, valid_keys, limits, groups))
+            const auto param = node.parameters.find(6);
+            const float scale = param == node.parameters.end() ? 0.f : std::strtof(param->second.c_str(), nullptr);
+            AttentionDispatch plan;
+            if (!select_attention(plan, *layout_.attention, planes, valid_keys, scale, layout_.attention_config))
             {
-                limits = layout_.compact_attention;
-                if (!attention_head_groups(planes, valid_keys, limits, groups))
-                {
-                    error = node.name + " has no legal attention head and query group for this device";
-                    return;
-                }
+                error = node.name + " has no legal attention head and query group for this device";
+                return;
             }
-            if (layout_.direct_attention.unpack_heads && node.integer(error, 19, -1) >= 0 && !request_.kv_full_rows)
+            const auto& config = plan.limits.config;
+            const auto& groups = plan.head_counts;
+            if (layout_.attention_config.unpack() && node.integer(error, 19, -1) >= 0 && !request_.kv_full_rows)
             {
                 // A pack1 producer writes the cache directly. Other layouts
                 // use a temporary pack4 Crop before the persistent pack1 copy.
                 for (const auto* tensor : { &k, &v })
                     for (uint64_t rows : {request_.kv_prefix_rows, request_.kv_cached_audio})
-                        if (rows && !(layout_.direct_attention.pack_kv && tensor->packing == 1))
+                        if (rows && !(layout_.attention->pack_keys_values() && tensor->packing == 1))
                         {
                             auto crop = allocate(error, shape({kDiTHeadWidth, rows, kDiTHeads}, 2, true), node.name + " cache crop");
                             if (!error.empty())
@@ -1228,16 +1252,16 @@ private:
             result.push_back(allocate(error, out[0], node.name, false));
             if (groups.size() > 1)
                 usage_.weight_resets.insert(usage_.execution_order.size());
-            if (limits.unpack_heads || limits.scaled_fp16)
+            if (config.unpack() || config.scaled_fp16)
                 for (int count : groups)
                 {
                     std::vector<Value> copies;
-                    if (limits.scaled_fp16)
+                    if (config.scaled_fp16)
                         copies.push_back(allocate(error, shape({uint64_t(count)}, 4, false), node.name + " attention range flags"));
                     for (size_t i = 0; i < planes.size(); i++)
                     {
                         const auto& p = planes[i];
-                        if (p.rows && (limits.scaled_fp16 ? i != 3 : p.pack == 4))
+                        if (p.rows && (config.scaled_fp16 ? i != 3 : p.pack == 4))
                             copies.push_back(allocate(error, shape({kDiTHeadWidth, uint64_t(p.rows), uint64_t(count)}, 2, false),
                                 node.name + " head conversion"));
                     }
@@ -1339,9 +1363,9 @@ private:
         }
         result.push_back(allocate(error, shape({ d, rows }, 2, true), node.name));
         std::vector<Value> workspace;
-        const auto up = ffn_weight_sizes(error, layout_, cap, d, f, ProjectionKind::Gate, ranks[0]);
-        const auto down = up.cm2 && !ranks[1] ? ProjectionKind::Panel : ProjectionKind::Down;
-        const FfnWeightSizes weights[] = { up, ffn_weight_sizes(error, layout_, cap, f, d, down, ranks[1]) };
+        const auto weights = ffn_weight_sizes(error, layout_, node);
+        if (!error.empty())
+            return;
         const uint64_t hidden_rows = aligned_memory_bytes(error, tile, weights[1].hidden_row_alignment);
         workspace.push_back(allocate(error, shape({ f, hidden_rows }, 2, false), node.name + " gated activation"));
         if (rank)
@@ -1819,9 +1843,8 @@ private:
             }
             if (node.type == "H3Linear")
             {
-                const int k = node.integer(error, 9), n = node.integer(error, 8);
-                const auto weight = ffn_weight_sizes(error, layout_, node.integer(error, 0), k, n,
-                    node.integer(error, 1) ? ProjectionKind::Heads : ProjectionKind::Linear, 0);
+                const auto weight = linear_weight_sizes(error, layout_, node);
+                const auto k = node.integer(error, 9);
                 const auto rows = out_shapes[0].dimensions[1];
                 if (weight.conversion_row_alignment)
                 {
@@ -2626,8 +2649,7 @@ std::vector<WeightAllocation> model_weight_allocations(
         const uint64_t scalar = layout.bf16 && !(get(31) & 4) ? 2 : 4;
         if (node.type == "H3Linear")
         {
-            const auto weight = ffn_weight_sizes(error, layout, get(0), get(9), get(8),
-                get(1) ? ProjectionKind::Heads : ProjectionKind::Linear, 0);
+            const auto weight = linear_weight_sizes(error, layout, node);
             const uint64_t count = multiply(error, get(9), get(8));
             const uint64_t compact = multiply(error, count, 2);
             const uint64_t bytes = multiply(error, weight.elements[0], 2);
@@ -2662,16 +2684,14 @@ std::vector<WeightAllocation> model_weight_allocations(
             };
             value.source_mapping_scratch = 0;
             const auto down = graph.ffn_down_layers.find(node.name);
-            bool panel = false;
+            const auto weights = ffn_weight_sizes(error, layout, node);
             for (int i = 0; i < 2; i++)
             {
                 const auto mapping = graph.loading_source_mapping.find(
                     i && down != graph.ffn_down_layers.end() ? down->second : node.name);
                 const uint64_t source = mapping == graph.loading_source_mapping.end() ? 0 : mapping->second;
                 const uint64_t k = i ? f : d, n = i ? d : 2 * f, rank = get(3 + i);
-                const auto kind = !i ? ProjectionKind::Gate : panel && !rank ? ProjectionKind::Panel : ProjectionKind::Down;
-                const auto packed = ffn_weight_sizes(error, layout, get(2, 1024), k, i ? d : f, kind, rank);
-                panel = packed.cm2;
+                const auto& packed = weights[i];
                 tensor(multiply(error, n, k), packed.elements[0], source, true);
                 if (packed.scales)
                 {

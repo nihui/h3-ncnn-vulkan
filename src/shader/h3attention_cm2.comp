@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+
 #version 450
 
 #extension GL_KHR_memory_scope_semantics : require
@@ -31,6 +32,9 @@ layout(push_constant) uniform parameter
     uint out_base;
 } p;
 
+#define PROB coopmat<bfloat16_t, gl_ScopeWorkgroup, M, N, gl_MatrixUseA>
+#define VALUE coopmat<bfloat16_t, gl_ScopeWorkgroup, N, D, gl_MatrixUseB>
+#define ONES coopmat<bfloat16_t, gl_ScopeWorkgroup, N, N, gl_MatrixUseB>
 #define SCORE coopmat<float, gl_ScopeWorkgroup, M, N, gl_MatrixUseAccumulator>
 #define OUTPUT coopmat<float, gl_ScopeWorkgroup, M, D, gl_MatrixUseAccumulator>
 
@@ -39,6 +43,22 @@ float broadcast_value(const in float a, const in float b) { return a; }
 float maximum(const in uint row, const in uint col, const in float a, const in float b) { return max(a, b); }
 float exponential(const in uint row, const in uint col, const in float a) { return exp2(a); }
 float mask_tail(const in uint row, const in uint col, const in float a, const in uint valid) { return col >= valid ? a : -3.402823e+38f; }
+
+void softmax(SCORE s, inout SCORE row_max, inout SCORE row_sum, out PROB prob, out OUTPUT factor)
+{
+    SCORE next_max;
+    coopMatReduceNV(next_max, s, gl_CooperativeMatrixReduceRowNV, larger);
+    coopMatPerElementNV(next_max, next_max, maximum, row_max);
+    SCORE correction;
+    coopMatPerElementNV(correction, (row_max - next_max) * (p.scale * 1.4426950408889634f), exponential);
+    coopMatPerElementNV(s, (s - next_max) * (p.scale * 1.4426950408889634f), exponential);
+    row_max = next_max;
+    prob = PROB(s);
+    ONES ones = ONES(1.f);
+    SCORE partial = coopMatMulAdd(prob, ones, SCORE(0.f));
+    row_sum = row_sum * correction + partial;
+    coopMatReduceNV(factor, correction, gl_CooperativeMatrixReduceRowNV, broadcast_value);
+}
 
 void main()
 {
@@ -62,53 +82,32 @@ void main()
     {
         const uint first = pos;
         coopmat<bfloat16_t, gl_ScopeWorkgroup, D, N, gl_MatrixUseB> k;
-        coopmat<bfloat16_t, gl_ScopeWorkgroup, N, D, gl_MatrixUseB> v;
+        VALUE v;
         coopMatLoadTensorNV(k, K_blob_data, p.K_base * 8 + head * uint(p.K_cstep), sliceTensorLayoutNV(kv_layout, first, N, 0, D), transpose_k);
 
         SCORE s = coopMatMulAdd(q, k, SCORE(0.f));
 
-
-        SCORE next_max;
-        coopMatReduceNV(next_max, s, gl_CooperativeMatrixReduceRowNV, larger);
-        coopMatPerElementNV(next_max, next_max, maximum, row_max);
-        SCORE correction;
-        coopMatPerElementNV(correction, (row_max - next_max) * (p.scale * 1.4426950408889634f), exponential);
-        coopMatPerElementNV(s, (s - next_max) * (p.scale * 1.4426950408889634f), exponential);
-        row_max = next_max;
-        coopmat<bfloat16_t, gl_ScopeWorkgroup, M, N, gl_MatrixUseA> pa = coopmat<bfloat16_t, gl_ScopeWorkgroup, M, N, gl_MatrixUseA>(s);
-        coopmat<bfloat16_t, gl_ScopeWorkgroup, N, N, gl_MatrixUseB> ones = coopmat<bfloat16_t, gl_ScopeWorkgroup, N, N, gl_MatrixUseB>(1.f);
-        SCORE partial = coopMatMulAdd(pa, ones, SCORE(0.f));
-        row_sum = row_sum * correction + partial;
+        PROB prob;
         OUTPUT factor;
-        coopMatReduceNV(factor, correction, gl_CooperativeMatrixReduceRowNV, broadcast_value);
+        softmax(s, row_max, row_sum, prob, factor);
         coopMatLoadTensorNV(v, V_blob_data, p.V_base * 8 + head * uint(p.V_cstep), sliceTensorLayoutNV(kv_layout, first, N, 0, D));
-        o = coopMatMulAdd(pa, v, o * factor);
+        o = coopMatMulAdd(prob, v, o * factor);
     }
     if (pos < keys)
     {
         const uint first = keys - N;
         coopmat<bfloat16_t, gl_ScopeWorkgroup, D, N, gl_MatrixUseB> k;
-        coopmat<bfloat16_t, gl_ScopeWorkgroup, N, D, gl_MatrixUseB> v;
+        VALUE v;
         coopMatLoadTensorNV(k, K_blob_data, p.K_base * 8 + head * uint(p.K_cstep), sliceTensorLayoutNV(kv_layout, first, N, 0, D), transpose_k);
 
         SCORE s = coopMatMulAdd(q, k, SCORE(0.f));
         coopMatPerElementNV(s, s, mask_tail, pos - first);
 
-        SCORE next_max;
-        coopMatReduceNV(next_max, s, gl_CooperativeMatrixReduceRowNV, larger);
-        coopMatPerElementNV(next_max, next_max, maximum, row_max);
-        SCORE correction;
-        coopMatPerElementNV(correction, (row_max - next_max) * (p.scale * 1.4426950408889634f), exponential);
-        coopMatPerElementNV(s, (s - next_max) * (p.scale * 1.4426950408889634f), exponential);
-        row_max = next_max;
-        coopmat<bfloat16_t, gl_ScopeWorkgroup, M, N, gl_MatrixUseA> pa = coopmat<bfloat16_t, gl_ScopeWorkgroup, M, N, gl_MatrixUseA>(s);
-        coopmat<bfloat16_t, gl_ScopeWorkgroup, N, N, gl_MatrixUseB> ones = coopmat<bfloat16_t, gl_ScopeWorkgroup, N, N, gl_MatrixUseB>(1.f);
-        SCORE partial = coopMatMulAdd(pa, ones, SCORE(0.f));
-        row_sum = row_sum * correction + partial;
+        PROB prob;
         OUTPUT factor;
-        coopMatReduceNV(factor, correction, gl_CooperativeMatrixReduceRowNV, broadcast_value);
+        softmax(s, row_max, row_sum, prob, factor);
         coopMatLoadTensorNV(v, V_blob_data, p.V_base * 8 + head * uint(p.V_cstep), sliceTensorLayoutNV(kv_layout, first, N, 0, D));
-        o = coopMatMulAdd(pa, v, o * factor);
+        o = coopMatMulAdd(prob, v, o * factor);
     }
 
     OUTPUT divisor;

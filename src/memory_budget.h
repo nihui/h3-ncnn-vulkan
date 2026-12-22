@@ -80,9 +80,7 @@ struct MemoryPlan
     std::shared_ptr<FfnKernels> ffn;
     std::shared_ptr<ncnn::Pipeline> adaln;
     bool native_attention = false;
-    bool scaled_fp16 = true;
-    int attention_unpack_heads = 0;
-    int attention_scaled_heads = 0;
+    AttentionConfig attention;
     bool feasible = true;
     bool disk_shortfall = false;
     std::string failure;

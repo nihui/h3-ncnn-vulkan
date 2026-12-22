@@ -31,6 +31,16 @@ bool supports_native_bf16_cooperative_matrix(const ncnn::GpuInfo& info)
 
 namespace
 {
+enum class ProjectionKind
+{
+    Linear,
+    Heads,
+    Gate,
+    Down,
+    Panel,
+    Adapter
+};
+
 enum class WeightLayout
 {
     Rows,
@@ -72,8 +82,8 @@ struct CooperativeTile
 {
     int m = 0, n = 0, k = 0, subgroup_size = 0;
     bool packed_a = false;
-    bool linear = false;
-    bool shared_b_fits = false;
+    bool cm2 = false;
+    bool shared_b = false;
     bool scaled_fp16 = false;
     static constexpr int sg_k = 2;
     int sg_m = 2, sg_n = 2;
@@ -81,14 +91,14 @@ struct CooperativeTile
 };
 
 bool cooperative_tile(CooperativeTile& tile, const CooperativeMatrixShape& shape, const ncnn::VulkanDevice* device,
-    const ncnn::Option& opt, int rows, int k, int n, bool gate, bool live, bool allow_scaled_fp16, bool allow_packed_a)
+    const ncnn::Option& opt, int rows, int k, int n, ProjectionKind kind, bool live, bool allow_scaled_fp16, bool allow_packed_a)
 {
     const auto& info = device->info;
     const bool native_bf16 = opt.use_bf16_storage && supports_native_bf16_cooperative_matrix(info);
     const auto& limits = info.physicalDeviceProperties().limits;
-    constexpr int width = kDiTHeads * kDiTHeadWidth;
-    tile.linear = !gate && ((k == kDiTWidth && n == width) || (k == width && n == kDiTWidth));
-    tile.scaled_fp16 = allow_scaled_fp16 && (gate || tile.linear) && !native_bf16 && !live
+    const bool gate = kind == ProjectionKind::Gate;
+    const bool linear = kind == ProjectionKind::Linear || kind == ProjectionKind::Heads;
+    tile.scaled_fp16 = allow_scaled_fp16 && (gate || linear) && !native_bf16 && !live
         && (opt.use_bf16_storage || opt.use_bf16_packed) && info.support_fp16_arithmetic()
         && info.support_cooperative_matrix() && (info.support_subgroup_ops() & VK_SUBGROUP_FEATURE_BASIC_BIT)
         && limits.maxComputeWorkGroupInvocations >= 128 && limits.maxComputeWorkGroupSize[0] >= 128
@@ -109,7 +119,7 @@ bool cooperative_tile(CooperativeTile& tile, const CooperativeMatrixShape& shape
     const bool unroll = uint64_t(tile.m) * tile.n <= 8ull * shape.subgroup;
     if (tile.scaled_fp16 && unroll && rows >= 1024)
     {
-        if (tile.linear)
+        if (linear)
         {
             // reuse A across twice as many columns with one accumulator per output
             tile.sg_n = 4;
@@ -121,7 +131,7 @@ bool cooperative_tile(CooperativeTile& tile, const CooperativeMatrixShape& shape
     const bool native_pack = native_bf16
         && limits.maxComputeWorkGroupInvocations >= 128 && limits.maxComputeWorkGroupSize[0] >= 128;
 
-    if (tile.linear && native_pack && allow_packed_a && !live && rows >= 1024 && info.vendor_id() == 0x1002)
+    if (linear && native_pack && allow_packed_a && !live && rows >= 1024 && info.vendor_id() == 0x1002)
         tile.wg_n = 1;
     const int sg = tile.subgroup_size;
     const bool fixed = int(info.min_subgroup_size()) == sg && int(info.max_subgroup_size()) == sg;
@@ -162,10 +172,11 @@ bool cooperative_tile(CooperativeTile& tile, const CooperativeMatrixShape& shape
         const uint64_t padded_rows = (uint64_t(rows) + alignment - 1) / alignment * alignment;
         const bool pack_fits = padded_rows * k * 2 <= limits.maxStorageBufferRange;
         const bool pack_down = info.vendor_id() == 0x1002 && out_bytes + b_bytes <= limits.maxComputeSharedMemorySize;
-        tile.packed_a = !live && allow_packed_a && pack_fits && (tile.scaled_fp16 || (native_pack && (gate || tile.linear || pack_down)));
+        tile.packed_a = !live && allow_packed_a && pack_fits && (tile.scaled_fp16 || (native_pack && (gate || linear || pack_down)));
         const uint64_t shared_bytes = out_bytes + (tile.packed_a ? 0 : a_bytes);
-        tile.shared_b_fits = shared_bytes + b_bytes <= limits.maxComputeSharedMemorySize;
-        if (shared_bytes <= limits.maxComputeSharedMemorySize && (!tile.scaled_fp16 || (tile.packed_a && tile.shared_b_fits))
+        tile.shared_b = shared_bytes + b_bytes <= limits.maxComputeSharedMemorySize
+            && !(linear && tile.packed_a && native_bf16 && tile.wg_n == 1);
+        if (shared_bytes <= limits.maxComputeSharedMemorySize && (!tile.scaled_fp16 || (tile.packed_a && tile.shared_b))
             && columns && elements <= std::numeric_limits<int>::max() && elements * 2 <= limits.maxStorageBufferRange)
             return true;
 
@@ -178,15 +189,28 @@ bool cooperative_tile(CooperativeTile& tile, const CooperativeMatrixShape& shape
     }
 }
 
-bool supports_ffn_cm2(const ncnn::GpuInfo& info, int columns)
+bool cooperative_tile_cm2(CooperativeTile& tile, const ncnn::GpuInfo& info, int rows, int k, int n, ProjectionKind kind)
 {
-    if (!info.support_VK_NV_cooperative_matrix2() || !full_subgroup(info, 32) || info.max_compute_workgroup_subgroups() < 4)
+    if (!info.support_VK_NV_cooperative_matrix2() || !supports_native_bf16_cooperative_matrix(info)
+        || !full_subgroup(info, 32) || info.max_compute_workgroup_subgroups() < 4)
+        return false;
+
+    // the gate writes the packed panels consumed directly by the down projection
+    if (kind == ProjectionKind::Down || kind == ProjectionKind::Adapter || rows < 1024 || k % 64)
+        return false;
+    const bool gate = kind == ProjectionKind::Gate;
+    const int columns = gate ? 64 : 128;
+    const auto& limits = info.physicalDeviceProperties().limits;
+    const uint64_t padded_rows = (uint64_t(rows) + 127) / 128 * 128;
+    const uint64_t elements = uint64_t(k) * n * (gate ? 2 : 1);
+    if (n % columns || elements > std::numeric_limits<int>::max() || elements * 2 > limits.maxStorageBufferRange
+        || padded_rows * k * 2 > limits.maxStorageBufferRange)
         return false;
     const auto& features = info.queryCooperativeMatrix2FeaturesNV();
     const auto& props = info.queryCooperativeMatrix2PropertiesNV();
     if (!features.cooperativeMatrixWorkgroupScope || !features.cooperativeMatrixFlexibleDimensions
         || !features.cooperativeMatrixPerElementOperations || !features.cooperativeMatrixTensorAddressing
-        || (columns == 64 && !features.cooperativeMatrixConversions)
+        || (gate && !features.cooperativeMatrixConversions)
         || props.cooperativeMatrixWorkgroupScopeMaxWorkgroupSize < 128
         || props.cooperativeMatrixFlexibleDimensionsMaxDimension < 128)
         return false;
@@ -197,7 +221,17 @@ bool supports_ffn_cm2(const ncnn::GpuInfo& info, int columns)
             && p.CType == VK_COMPONENT_TYPE_FLOAT32_KHR && p.ResultType == VK_COMPONENT_TYPE_FLOAT32_KHR
             && p.MGranularity && p.NGranularity && p.KGranularity
             && columns % p.MGranularity == 0 && 128 % p.NGranularity == 0 && 16 % p.KGranularity == 0)
+        {
+            tile.m = 128;
+            tile.n = columns;
+            tile.k = 16;
+            tile.subgroup_size = 32;
+            tile.sg_m = tile.sg_n = 1;
+            tile.wg_m = tile.wg_n = 1;
+            tile.cm2 = true;
+            tile.packed_a = gate || kind == ProjectionKind::Linear;
             return true;
+        }
     }
     return false;
 }
@@ -222,25 +256,19 @@ bool create_projection(Projection& projection, FfnShaders& shaders, const std::v
 {
     const bool gate = kind == ProjectionKind::Gate;
     const bool heads = kind == ProjectionKind::Heads;
-    const bool panel_input = kind == ProjectionKind::Panel;
     auto options = opt;
     options.vulkan_device_index = device->info.device_index();
     const auto& info = device->info;
     const auto& limits = info.physicalDeviceProperties().limits;
-    CooperativeTile tile;
     const auto compile = [&](const char* shader, int lx, int ly, int sg, int bm, int bn, WeightLayout layout,
-                             const std::vector<ncnn::vk_specialization_type>& specs = {})
+                             const std::vector<ncnn::vk_specialization_type>& specs = {}, const CooperativeTile& tile = {})
     {
         if (unsigned(lx) > limits.maxComputeWorkGroupSize[0] || unsigned(ly) > limits.maxComputeWorkGroupSize[1]
             || unsigned(lx * ly) > limits.maxComputeWorkGroupInvocations)
             return false;
-        const bool scaled_fp16 = tile.scaled_fp16 && layout == WeightLayout::Cooperative;
-        const bool full = full_subgroup(info, sg);
-        if (sg && options.use_bf16_storage && !full && !scaled_fp16)
-            return false;
         auto shader_options = options;
         if (layout == WeightLayout::Cooperative)
-            shader_options.use_shader_local_memory = tile.shared_b_fits && !(tile.linear && tile.packed_a && !scaled_fp16 && tile.wg_n == 1);
+            shader_options.use_shader_local_memory = tile.shared_b;
         const auto& spirv = shaders.compile(shader, shader_options);
         if (spirv.empty())
             return false;
@@ -251,49 +279,41 @@ bool create_projection(Projection& projection, FfnShaders& shaders, const std::v
         if (pipeline->local_size_x() != unsigned(lx) || pipeline->local_size_y() != unsigned(ly) || pipeline->local_size_z() != 1)
             return false;
         if (pipeline->create(spirv.data(), spirv.size() * sizeof(uint32_t), specs)
-            || pipeline->shader_info().binding_count != (scaled_fp16 ? 6 : live ? 5 : 3)
+            || pipeline->shader_info().binding_count != (tile.scaled_fp16 ? 6 : live ? 5 : 3)
             || pipeline->shader_info().push_constant_count != (live ? 9 : 7))
             return false;
-        projection.scaled_fp16 = scaled_fp16;
+        projection.scaled_fp16 = tile.scaled_fp16;
         projection.direct_heads = heads;
-        projection.cm2 = false;
-        projection.packed_a = layout == WeightLayout::Cooperative && tile.packed_a;
+        projection.cm2 = tile.cm2;
+        projection.packed_a = tile.packed_a;
         projection.pipeline = std::move(pipeline);
         projection.tile_m = bm;
         projection.tile_n = bn;
         projection.layout = layout;
         projection.sg_m = tile.sg_m;
         projection.sg_n = tile.sg_n;
-        projection.fragment_m = layout == WeightLayout::Cooperative ? tile.m : 0;
-        projection.fragment_n = layout == WeightLayout::Cooperative ? tile.n : 0;
-        projection.fragment_k = layout == WeightLayout::Cooperative ? tile.k : 0;
+        projection.fragment_m = tile.m;
+        projection.fragment_n = tile.n;
+        projection.fragment_k = tile.k;
         return true;
     };
+
+    CooperativeTile workgroup;
+    if (opt.use_cooperative_matrix && opt.use_bf16_storage && allow_packed_a && !live
+        && cooperative_tile_cm2(workgroup, info, rows, k, n, kind))
+    {
+        std::vector<ncnn::vk_specialization_type> specs(1);
+        specs[0].u32 = heads ? kDiTHeadWidth : 0;
+        if (compile(ffn_cm2_shaders[gate], 128, 1, workgroup.subgroup_size, workgroup.m, workgroup.n,
+                WeightLayout::Cooperative, specs, workgroup))
+            return true;
+    }
+
     for (const auto& shape : shapes)
     {
-        tile = {};
-        if (!cooperative_tile(tile, shape, device, opt, rows, k, n, gate, live, allow_scaled_fp16, allow_packed_a))
+        CooperativeTile tile;
+        if (!cooperative_tile(tile, shape, device, opt, rows, k, n, kind, live, allow_scaled_fp16, allow_packed_a))
             continue;
-        const int columns = gate ? 64 : 128;
-        const bool panel_fits = k % 64 == 0 && (uint64_t(rows) + 127) / 128 * 128 * k * 2 <= limits.maxStorageBufferRange;
-        const bool cm2 = (panel_input || ((gate || tile.linear) && tile.packed_a))
-            && !tile.scaled_fp16 && tile.sg_m == 4 && panel_fits && n % columns == 0 && supports_ffn_cm2(info, columns);
-        if (cm2)
-        {
-            std::vector<ncnn::vk_specialization_type> specs(1);
-            specs[0].u32 = heads ? kDiTHeadWidth : 0;
-            if (compile(ffn_cm2_shaders[gate], 128, 1, 32, 128, columns, WeightLayout::Cooperative, specs))
-            {
-                // keep the accumulator footprint constant across single and gated projections
-                projection.fragment_m = 128;
-                projection.fragment_n = columns;
-                projection.fragment_k = 16;
-                projection.sg_m = projection.sg_n = 1;
-                projection.cm2 = true;
-                projection.packed_a = !heads && !panel_input;
-                return true;
-            }
-        }
 
         std::vector<ncnn::vk_specialization_type> specs(9);
         specs[0].u32 = tile.m;
@@ -311,9 +331,10 @@ bool create_projection(Projection& projection, FfnShaders& shaders, const std::v
         else if (tile.packed_a)
             shader = ffn_cm_packed_a_shaders[gate];
         if (compile(shader, tile.subgroup_size * tile.wg_m * tile.wg_n, 1, tile.subgroup_size,
-            tile.m * tile.sg_m * tile.wg_m, tile.n * tile.sg_n * tile.wg_n, WeightLayout::Cooperative, specs))
+            tile.m * tile.sg_m * tile.wg_m, tile.n * tile.sg_n * tile.wg_n, WeightLayout::Cooperative, specs, tile))
             return true;
     }
+
     const int sg = info.subgroup_size();
     if (options.use_shader_local_memory && sg <= 64 && limits.maxComputeSharedMemorySize >= (gate ? 3u : 2u) * 8 * 33 * 8
         && compile(ffn_shaders[gate][live], 8, 8, 0, 32, 32, WeightLayout::Channels4))
@@ -321,7 +342,8 @@ bool create_projection(Projection& projection, FfnShaders& shaders, const std::v
     options.use_shader_local_memory = false;
     const auto required = VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_SHUFFLE_BIT;
     const bool shuffle = info.vendor_id() != 0x5143 || info.queryMaintenance4Features().maintenance4;
-    if (options.use_subgroup_ops && shuffle && sg >= 4 && sg <= 128 && !(sg & (sg - 1))
+    if (options.use_subgroup_ops && shuffle && (!options.use_bf16_storage || full_subgroup(info, sg))
+        && sg >= 4 && sg <= 128 && !(sg & (sg - 1))
         && (info.querySubgroupProperties().supportedStages & VK_SHADER_STAGE_COMPUTE_BIT)
         && (info.support_subgroup_ops() & required) == required)
     {
@@ -357,9 +379,7 @@ std::unique_ptr<ncnn::Pipeline> create_pack_a_pipeline(const Projection& project
         pack_local_size /= 2;
     unsigned pack_reduce_size = pack_local_size;
     if (scaled && subgroup_reduction && info.support_VK_EXT_subgroup_size_control())
-    {
         pack_reduce_size = std::min(pack_local_size, info.max_compute_workgroup_subgroups());
-    }
     convert->set_local_size_xyz(pack_local_size, 1, 1);
     if (convert->local_size_x() != pack_local_size || convert->local_size_y() != 1 || convert->local_size_z() != 1)
         return {};
@@ -410,6 +430,18 @@ struct FfnKernels
             }
         }
         return projection;
+    }
+
+    std::pair<const Projection&, const Projection&> ffn(int rows, int width, int hidden, int up_rank, int down_rank)
+    {
+        const auto& up = get(rows, width, hidden, ProjectionKind::Gate, up_rank != 0);
+        const auto kind = up.cm2 && !down_rank ? ProjectionKind::Panel : ProjectionKind::Down;
+        return { up, get(rows, hidden, width, kind, down_rank != 0) };
+    }
+
+    const Projection& linear(int rows, int k, int n, bool heads)
+    {
+        return get(rows, k, n, heads ? ProjectionKind::Heads : ProjectionKind::Linear, false);
     }
 };
 
@@ -755,7 +787,7 @@ public:
     {
         if (!vkdev)
             return -1;
-        projection_ = &kernels_.get(rows_, k_, n_, heads_ ? ProjectionKind::Heads : ProjectionKind::Linear, false);
+        projection_ = &kernels_.linear(rows_, k_, n_, heads_);
         if (!projection_->pipeline)
             return -1;
         return load_weight(weight_, mb, k_, n_, projection_->scaled_fp16, std::clamp(kernels_.opt.num_threads, 1, 8)) ? 0 : -100;
@@ -873,9 +905,9 @@ public:
                 && (!rank || (load_weight(weights.low, mb, k, rank)
                     && load_weight(weights.high, mb, rank, n)));
         };
-        up_projection_ = &kernels_.get(tile_rows_, width_, hidden_, ProjectionKind::Gate, up_.rank != 0);
-        const auto down = up_projection_->cm2 && !down_.rank ? ProjectionKind::Panel : ProjectionKind::Down;
-        down_projection_ = &kernels_.get(tile_rows_, hidden_, width_, down, down_.rank != 0);
+        const auto [up, down] = kernels_.ffn(tile_rows_, width_, hidden_, up_.rank, down_.rank);
+        up_projection_ = &up;
+        down_projection_ = &down;
         if (!up_projection_->pipeline || !down_projection_->pipeline)
             return -1;
         return load(up_, width_, 2 * hidden_, up_projection_->scaled_fp16) && load(down_, hidden_, width_) ? 0 : -100;
@@ -1085,14 +1117,37 @@ std::shared_ptr<FfnKernels> create_ffn_kernels(const ncnn::VulkanDevice* device,
     return kernels;
 }
 
-FfnWeightLayout ffn_weight_layout(FfnKernels& kernels, int rows, int k, int n, ProjectionKind kind, bool live)
+static FfnWeightLayout weight_layout(const Projection& p, int n)
 {
-    const auto& p = kernels.get(rows, k, n, kind, live);
     if (!p.pipeline)
         return {};
-    return { p.layout == WeightLayout::Cooperative ? packed_columns(n, p.tile_n) : n,
-        p.packed_a ? p.tile_m : 0, p.scaled_fp16, p.cm2 && kind == ProjectionKind::Panel ? p.tile_m : 1, p.cm2,
-        p.layout == WeightLayout::Cooperative };
+    const bool cooperative = p.layout == WeightLayout::Cooperative;
+    return { cooperative ? packed_columns(n, p.tile_n) : n, p.packed_a ? p.tile_m : 0,
+        p.scaled_fp16, 1, cooperative };
+}
+
+FfnWeightLayout linear_weight_layout(FfnKernels& kernels, int rows, int k, int n, bool heads)
+{
+    return weight_layout(kernels.linear(rows, k, n, heads), n);
+}
+
+std::array<FfnWeightLayout, 2> ffn_weight_layout(FfnKernels& kernels, int rows, int width, int hidden, int up_rank, int down_rank)
+{
+    const auto [up, down] = kernels.ffn(rows, width, hidden, up_rank, down_rank);
+    std::array<FfnWeightLayout, 2> layouts = { weight_layout(up, hidden), weight_layout(down, width) };
+    if (down.cm2)
+        layouts[1].hidden_row_alignment = down.tile_m;
+    for (int i = 0; i < 2; i++)
+    {
+        const int rank = i ? down_rank : up_rank;
+        if (rank)
+        {
+            const int stride = (rank + 3) / 4 * 4;
+            const auto& low = kernels.get(rows, i ? hidden : width, stride, ProjectionKind::Adapter, false);
+            layouts[i].adapter_columns = weight_layout(low, stride).columns;
+        }
+    }
+    return layouts;
 }
 
 bool register_h3ffn(ncnn::Net& net, FfnKernels* kernels)

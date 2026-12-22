@@ -88,12 +88,23 @@ bool tiled_attention(const MemoryNode& node)
         && !parameter_enabled(node, 7) && !parameter_enabled(node, 18) && !node.parameters.count(19);
 }
 
+std::map<std::string, size_t> consumer_counts(const std::vector<MemoryNode>& nodes)
+{
+    std::map<std::string, size_t> counts;
+    for (const auto& node : nodes)
+        for (const auto& input : node.inputs)
+            counts[input]++;
+    return counts;
+}
+
+void remove_fused_nodes(std::vector<MemoryNode>& nodes)
+{
+    nodes.erase(std::remove_if(nodes.begin(), nodes.end(), [](const MemoryNode& node) { return node.type.empty(); }), nodes.end());
+}
+
 void fuse_attention_layout(MemoryGraph& graph)
 {
-    std::map<std::string, size_t> uses;
-    for (const auto& node : graph.nodes)
-        for (const auto& input : node.inputs)
-            uses[input]++;
+    auto uses = consumer_counts(graph.nodes);
     const auto producer = [&](const std::string& blob) -> MemoryNode*
     {
         const auto it = graph.producers.find(blob);
@@ -105,9 +116,13 @@ void fuse_attention_layout(MemoryGraph& graph)
     };
     const std::map<int, std::string> merge_heads = { { 6, std::to_string(kDiTHeadWidth * kDiTHeads) + ",0c" } };
     const std::map<int, std::string> rotary_slice = { { -23300, "2," + std::to_string(kDiTRotaryWidth) + ",-233" }, { 1, "2" } };
+    const auto is_permute = [&](const MemoryNode* p)
+    {
+        return p && p->type == "Permute" && p->inputs.size() == 1 && p->outputs.size() == 1 && p->parameters == axis;
+    };
     const auto permutes_heads = [&](const MemoryNode* p)
     {
-        if (!p || p->type != "Permute" || p->inputs.size() != 1 || p->outputs.size() != 1 || p->parameters != axis)
+        if (!is_permute(p))
             return false;
         p = producer(p->inputs[0]);
         if (p && p->type == "RMSNorm" && p->inputs.size() == 1 && !p->parameters.count(31))
@@ -176,8 +191,7 @@ void fuse_attention_layout(MemoryGraph& graph)
             || node.parameters != merge_heads)
             continue;
         auto* p = producer(node.inputs[0]);
-        if (!p || p->type != "Permute" || p->parameters != axis || p->inputs.size() != 1 || p->outputs.size() != 1
-            || uses[node.inputs[0]] != 1)
+        if (!is_permute(p) || uses[node.inputs[0]] != 1)
             continue;
         const auto* attention = producer(p->inputs[0]);
         if (!attention || (!tiled_attention(*attention) && attention->type != "H3AttentionTiles"))
@@ -188,16 +202,12 @@ void fuse_attention_layout(MemoryGraph& graph)
         node.parameters = { { 1, std::to_string(MergeHeads) } };
         p->type.clear();
     }
-    graph.nodes.erase(std::remove_if(graph.nodes.begin(), graph.nodes.end(),
-        [](const MemoryNode& node) { return node.type.empty(); }), graph.nodes.end());
+    remove_fused_nodes(graph.nodes);
 }
 
 void segment_reference_kv(std::vector<MemoryNode>& nodes)
 {
-    std::map<std::string, size_t> uses;
-    for (const auto& node : nodes)
-        for (const auto& input : node.inputs)
-            uses[input]++;
+    auto uses = consumer_counts(nodes);
 
     for (size_t i = 0; i + 1 < nodes.size(); i++)
     {
@@ -217,7 +227,7 @@ void segment_reference_kv(std::vector<MemoryNode>& nodes)
         attention.parameters[19] = slot->second;
         cache.type.clear();
     }
-    nodes.erase(std::remove_if(nodes.begin(), nodes.end(), [](const MemoryNode& node) { return node.type.empty(); }), nodes.end());
+    remove_fused_nodes(nodes);
 }
 
 MemoryGraph make_rough_graph(std::string& error, const MemoryGraph& core, bool segmented)
@@ -507,10 +517,7 @@ void prepare_transformer_graph(std::string& error, MemoryGraph& graph, bool roug
     if (adaln)
         fuse_adaln(source);
     graph.producers.clear();
-    std::map<std::string, size_t> consumers;
-    for (const auto& node : source)
-        for (const auto& input : node.inputs)
-            consumers[input]++;
+    auto consumers = consumer_counts(source);
     for (size_t i = 0; i < source.size();)
     {
         auto& node = source[i];
@@ -565,10 +572,7 @@ void prepare_linear_projections(MemoryGraph& graph, int rows)
     source.swap(graph.nodes);
     graph.producers.clear();
     graph.nodes.reserve(source.size());
-    std::map<std::string, int> uses;
-    for (const auto& node : source)
-        for (const auto& input : node.inputs)
-            uses[input]++;
+    auto uses = consumer_counts(source);
     for (auto& node : source)
     {
         if (node.type == "Gemm" && node.inputs.size() == 1 && node.outputs.size() == 1

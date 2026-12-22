@@ -3,6 +3,10 @@
 #version 450
 
 layout(constant_id = 0) const uint mode = 0;
+layout(constant_id = 1) const uint head_count = 56;
+layout(constant_id = 2) const uint head_width = 128;
+
+const uint head_vectors = head_width / 8u;
 
 layout(binding = 0) readonly buffer a_blob { uvec4 a_data[]; };
 layout(binding = 1) writeonly buffer top_blob { uvec4 top_data[]; };
@@ -38,16 +42,16 @@ void main()
     {
         if (y >= p.rows / p.pack)
             return;
-        uint src = p.a_base + (z * p.a_cstep + y * p.pack * 128u + d) / 8u;
-        uint dst = p.top_base + ((y * 56u + z) * 128u + d) * p.pack / 8u;
+        uint src = p.a_base + (z * p.a_cstep + y * p.pack * head_width + d) / 8u;
+        uint dst = p.top_base + ((y * head_count + z) * head_width + d) * p.pack / 8u;
         if (p.pack == 1u)
             top_data[dst] = a_data[src];
         else
         {
             uvec4 a = a_data[src];
-            uvec4 b = a_data[src + 16u];
-            uvec4 c = a_data[src + 32u];
-            uvec4 e = a_data[src + 48u];
+            uvec4 b = a_data[src + head_vectors];
+            uvec4 c = a_data[src + head_vectors * 2u];
+            uvec4 e = a_data[src + head_vectors * 3u];
             for (uint i = 0; i < 4; i++)
             {
                 uvec4 v = uvec4(a[i], b[i], c[i], e[i]);
@@ -64,8 +68,8 @@ void main()
         if (y >= p.rows / p.pack)
             return;
 
-        const uint src = p.a_base + ((y * p.a_cstep + z * 128u + d) * p.pack) / 8u;
-        const uint dst = p.top_base + (z * p.top_cstep + y * p.pack * 128u + d) / 8u;
+        const uint src = p.a_base + ((y * p.a_cstep + z * head_width + d) * p.pack) / 8u;
+        const uint dst = p.top_base + (z * p.top_cstep + y * p.pack * head_width + d) / 8u;
         if (p.pack == 1u)
             top_data[dst] = a_data[src];
         else
@@ -75,7 +79,7 @@ void main()
             uvec4 c = a_data[src + 2u];
             uvec4 e = a_data[src + 3u];
             for (uint i = 0; i < 4; i++)
-                top_data[dst + i * 16u] = gather4(a, b, c, e, i);
+                top_data[dst + i * head_vectors] = gather4(a, b, c, e, i);
         }
         return;
     }
@@ -83,7 +87,7 @@ void main()
     if (y >= p.rows)
         return;
 
-    const uint src = p.a_base + (z * p.a_cstep + y * 128u + d) / 8u;
-    const uint dst = p.top_base + (z * p.top_cstep + y * 128u + d) / 8u;
+    const uint src = p.a_base + (z * p.a_cstep + y * head_width + d) / 8u;
+    const uint dst = p.top_base + (z * p.top_cstep + y * head_width + d) / 8u;
     top_data[dst] = a_data[src];
 }

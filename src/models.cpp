@@ -117,9 +117,7 @@ H3ModelSet::~H3ModelSet()
 
 void H3ModelSet::set_memory_plan(MemoryPlan plan)
 {
-    attention_->unpack_heads = plan.attention_unpack_heads;
-    attention_->scaled_heads = plan.attention_scaled_heads;
-    attention_->use_scaled_fp16 = plan.scaled_fp16;
+    attention_->config = plan.attention;
     memory_plan_ = std::move(plan);
 }
 
@@ -252,14 +250,14 @@ std::unique_ptr<ncnn::Net> H3ModelSet::load(std::string& error, Component compon
         if (transformer)
         {
             auto* attention = memory_plan_.native_attention ? nullptr : attention_.get();
-            if (attention && !attention->pipeline(false, attention->unpack_heads))
+            if (attention && !attention->pipeline(false, attention->config))
                 attention = nullptr;
             if (!register_transformer_tiles(*net, attention, memory_plan_.ffn.get(), memory_plan_.adaln.get()))
             {
                 error = "cannot register transformer tiles";
                 return nullptr;
             }
-            const bool segmented = attention && attention->supports_segmented(attention->unpack_heads, memory_plan_.scaled_fp16);
+            const bool segmented = attention && attention->supports_segmented(attention->config);
             prepare_transformer_graph(error, graph, rough, plan.ffn_rows, plan.ffn_keep_weights, segmented,
                 attention && attention->pack_keys_values(), bool(memory_plan_.adaln));
             if (!error.empty())

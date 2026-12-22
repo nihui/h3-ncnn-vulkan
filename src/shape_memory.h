@@ -74,7 +74,8 @@ struct AllocationLayout
     bool subgroup_reductions = false;
     uint32_t norm_reduction_size = 0;
     uint32_t min_subgroup_size = 0;
-    AttentionDispatchLimits direct_attention, compact_attention, optimized_attention;
+    const AttentionKernels* attention = nullptr;
+    AttentionConfig attention_config;
     uint32_t flash_output_limit = 0;
     uint32_t cpu_threads = 1;
     uint32_t cpu_vector_width = 1;

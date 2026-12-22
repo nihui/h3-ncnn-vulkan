@@ -263,10 +263,9 @@ const char* component_name(Component component)
     return "";
 }
 
-static MemoryPlan::Stage place_stage(std::string& error, Component component, StageMemoryInput& input,
+static MemoryPlan::Stage plan_stage_tiles(std::string& error, Component component, StageMemoryInput& input,
     const ncnn::VulkanDevice* device, uint64_t ram_budget, uint64_t vram_budget,
-    const MemorySnapshot& available, bool estimate, const StageMemory* previous = nullptr,
-    bool allow_linear = true)
+    const MemorySnapshot& available, bool estimate, const StageMemory* previous, bool allow_linear)
 {
     MemoryPlan::Stage candidate;
     auto inventory = input.inventory;
@@ -406,11 +405,6 @@ static MemoryPlan::Stage place_stage(std::string& error, Component component, St
         if (linear_rows)
             prepare_linear_projections(inventory, linear_rows);
         consider(previous->ffn_rows, previous->ffn_keep_weights);
-        if (!inventory.ffn_down_layers.empty() && (!candidate.selected.vram || candidate.selected.disk_weights > available.disk_available))
-        {
-            error.clear();
-            return place_stage(error, component, input, device, ram_budget, vram_budget, available, estimate);
-        }
         return candidate;
     }
     if (inventory.ffn_down_layers.empty())
@@ -441,7 +435,7 @@ static MemoryPlan::Stage place_stage(std::string& error, Component component, St
             return {};
         }
         const int full = int(std::min((rows + 3) / 4 * 4, max_tile));
-        if (allow_linear && layout.bf16)
+        if (allow_linear)
         {
             linear_rows = int(rows);
             prepare_linear_projections(inventory, linear_rows);
@@ -474,23 +468,49 @@ static MemoryPlan::Stage place_stage(std::string& error, Component component, St
             }
         }
     }
-    // The original Gemm graph can fit with less activation storage.
-    if (linear_rows)
+    return candidate;
+}
+
+static MemoryPlan::Stage place_stage(std::string& error, Component component, StageMemoryInput& input,
+    const ncnn::VulkanDevice* device, uint64_t ram_budget, uint64_t vram_budget,
+    const MemorySnapshot& available, bool estimate, const StageMemory* previous = nullptr)
+{
+    const auto trial = [&](std::string& reason, const StageMemory* fixed, bool linear)
     {
-        if (!error.empty() || !candidate.selected.vram || candidate.selected.disk_weights > available.disk_available)
+        return plan_stage_tiles(reason, component, input, device, ram_budget, vram_budget, available, estimate, fixed, linear);
+    };
+    const auto fits_disk = [&](const MemoryPlan::Stage& stage)
+    {
+        return stage.selected.vram && stage.selected.disk_weights <= available.disk_available;
+    };
+
+    if (input.inventory.ffn_down_layers.empty())
+        return trial(error, previous, false);
+
+    if (previous)
+    {
+        std::string reason;
+        auto stage = trial(reason, previous, false);
+        if (reason.empty() && fits_disk(stage))
+            return stage;
+    }
+    if (input.layout.bf16)
+    {
+        std::string reason;
+        auto linear = trial(reason, nullptr, true);
+        if (reason.empty() && fits_disk(linear))
         {
-            error.clear();
-            return place_stage(error, component, input, device, ram_budget, vram_budget, available, estimate, nullptr, false);
-        }
-        if (estimate)
-        {
-            std::string plain_error;
-            const auto plain = place_stage(plain_error, component, input, device, ram_budget, vram_budget, available, true, nullptr, false);
-            if (plain_error.empty() && plain.minimum.vram && plain.minimum.vram < candidate.minimum.vram)
-                candidate.minimum = plain.minimum;
+            // The original Gemm graph can fit with less activation storage.
+            if (estimate)
+            {
+                const auto plain = trial(reason, nullptr, false);
+                if (reason.empty() && plain.minimum.vram && plain.minimum.vram < linear.minimum.vram)
+                    linear.minimum = plain.minimum;
+            }
+            return linear;
         }
     }
-    return candidate;
+    return trial(error, nullptr, false);
 }
 
 struct ModelInventory
@@ -506,15 +526,12 @@ static MemoryPlan plan_attention_memory(std::string& error, const std::string& m
     const AttentionKernels* attention, int heads, const MemorySnapshot& available, bool scaled_fp16, ModelInventory& models)
 {
     const bool scaled_attention = scaled_fp16 && attention && attention->convert_fp16;
-    const int scaled_heads = scaled_attention ? heads : 0;
-    const int unpack_heads = scaled_attention ? 0 : heads;
-    if (attention && !attention->pipeline(false, unpack_heads))
+    const AttentionConfig config { heads, scaled_attention };
+    if (attention && !attention->pipeline(false, config))
         attention = nullptr;
-    const bool segmented = attention && attention->supports_segmented(unpack_heads, scaled_fp16);
+    const bool segmented = attention && attention->supports_segmented(config);
     MemoryPlan result;
-    result.attention_unpack_heads = unpack_heads;
-    result.attention_scaled_heads = scaled_heads;
-    result.scaled_fp16 = scaled_fp16;
+    result.attention = config;
     const uint64_t total_ram = available.ram_available + available.process_anonymous;
     result.ram_budget = ram_budget ? ram_budget : total_ram;
     result.vram_budget = estimate && vram_budget ? vram_budget : stage_vram_limit(vram_budget, available);
@@ -524,20 +541,8 @@ static MemoryPlan plan_attention_memory(std::string& error, const std::string& m
     auto layouts = models.layouts;
     result.ffn = layouts[1].ffn;
     result.adaln = models.adaln;
-    if (attention)
-    {
-        if (unpack_heads && attention->optimized.contiguous)
-        {
-            layouts[1].optimized_attention = attention_dispatch_limits(*attention, device, unpack_heads);
-            layouts[1].optimized_attention.tile = attention->optimized.tile;
-            layouts[1].optimized_attention.threads = attention->optimized.threads;
-        }
-        if (attention->direct.pipeline(segmented))
-            layouts[1].compact_attention = attention_dispatch_limits(*attention, device);
-        layouts[1].direct_attention = scaled_attention
-            ? scaled_attention_dispatch_limits(*attention, device, scaled_heads)
-            : attention_dispatch_limits(*attention, device, unpack_heads);
-    }
+    layouts[1].attention = attention;
+    layouts[1].attention_config = config;
 
     for (size_t i = 0; i < workloads.size(); i++)
     {
@@ -895,7 +900,7 @@ static MemoryPlan plan_precision_memory(std::string& error, const std::string& m
     // share allocation queries and projection pipelines across head counts
     models.layouts = { query_allocation_layout(device, false), query_allocation_layout(device, true, scaled_fp16) };
     const bool scaled_attention = scaled_fp16 && attention && attention->convert_fp16;
-    const bool large_groups = scaled_attention && attention->supports_segmented(0, true)
+    const bool large_groups = scaled_attention && attention->supports_segmented({ 0, true })
         && std::any_of(workloads.begin(), workloads.end(), [](const MemoryWorkload& workload)
         {
             return workload.rough_mode >= 2 && workload.steps > 2;

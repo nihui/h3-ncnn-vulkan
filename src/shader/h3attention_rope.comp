@@ -2,6 +2,14 @@
 
 #version 450
 
+layout(constant_id = 0) const int head_count = 56;
+layout(constant_id = 1) const int head_width = 128;
+layout(constant_id = 2) const int rotary_width = 96;
+
+const int head_vectors = head_width / 4;
+const int rotary_vectors = rotary_width / 4;
+const int half_rotary = rotary_vectors / 2;
+
 layout(binding = 0) readonly buffer input_blob { sfpvec4 x[]; };
 layout(binding = 1) readonly buffer cosine_blob { sfpvec4 cosine[]; };
 layout(binding = 2) readonly buffer sine_blob { sfpvec4 sine[]; };
@@ -23,9 +31,9 @@ void main()
         return;
 
     // rotate two groups of four features or copy eight tail features
-    int d = col < 12 ? col : 24 + (col - 12) * 2;
-    int delta = col < 12 ? 12 : 1;
-    int src = (group * 56 + head) * 32 + d;
+    int d = col < half_rotary ? col : col * 2;
+    int delta = col < half_rotary ? half_rotary : 1;
+    int src = (group * head_count + head) * head_vectors + d;
     afpvec4 a[4];
     afpvec4 b[4];
     for (int i = 0; i < p.pack; i++)
@@ -36,7 +44,7 @@ void main()
     for (int i = 0; i < p.pack; i++)
     {
         int row = group * p.pack + i;
-        int dst = (head * p.rows + row) * 32 + d;
+        int dst = (head * p.rows + row) * head_vectors + d;
         afpvec4 u = a[0];
         afpvec4 v = b[0];
         if (p.pack == 4)
@@ -44,11 +52,11 @@ void main()
             u = afpvec4(a[0][i], a[1][i], a[2][i], a[3][i]);
             v = afpvec4(b[0][i], b[1][i], b[2][i], b[3][i]);
         }
-        if (col < 12)
+        if (col < half_rotary)
         {
-            int pos = row * 24 + d;
+            int pos = row * rotary_vectors + d;
             afpvec4 lo = u * buffer_ld4(cosine, pos) - v * buffer_ld4(sine, pos);
-            afpvec4 hi = u * buffer_ld4(sine, pos + 12) + v * buffer_ld4(cosine, pos + 12);
+            afpvec4 hi = u * buffer_ld4(sine, pos + half_rotary) + v * buffer_ld4(cosine, pos + half_rotary);
             u = lo;
             v = hi;
         }
