@@ -56,6 +56,7 @@ struct StageMemory
     uint64_t forward_shared_ram = 0;
     uint64_t uploaded_bytes = 0;
     uint64_t ffn_tiles = 0;
+    int linear_rows = 0;
     int ffn_rows = 1024;
     int ffn_keep_weights = 3;
     bool paged = false;
@@ -76,7 +77,8 @@ struct MemoryPlan
     uint64_t preprocessing_ram = 0;
     uint64_t ram_budget = 0;
     uint64_t vram_budget = 0;
-    uint64_t kv_bytes = 0;
+    std::shared_ptr<FfnKernels> ffn;
+    std::shared_ptr<ncnn::Pipeline> adaln;
     bool native_attention = false;
     bool scaled_fp16 = true;
     int attention_unpack_heads = 0;

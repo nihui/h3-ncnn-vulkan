@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "memory_budget.h"
 #include "attention_tiles.h"
+#include "h3adaln.h"
+#include "reference_kv.h"
 #include "runtime.h"
 #include "h3_config.h"
 #include "lora.h"
@@ -90,7 +92,7 @@ struct StageRequest
 {
     std::vector<GraphMemoryRequest> graphs;
     uint64_t retained;
-    uint64_t extra_host;
+    uint64_t load_inputs;
     uint64_t extra_device;
     bool rough;
 };
@@ -103,7 +105,7 @@ StageResources stage_resources(std::string& error, Component component, const Lo
     resources.load_extra = lora ? lora->loading_workspace(component) : 0;
     for (const auto& job : requests)
     {
-        resources.load_base = std::max(resources.load_base, job.retained);
+        resources.load_base = std::max(resources.load_base, job.retained + job.load_inputs);
         for (const auto& request : job.graphs)
         {
             auto usage = plan_graph_memory(error, graph, request, layout, &placements);
@@ -115,7 +117,7 @@ StageResources stage_resources(std::string& error, Component component, const Lo
             uint64_t inputs = 0;
             for (const auto& input : request.inputs)
                 inputs += input.second.storage_bytes(error);
-            usage.retained_host = job.retained + job.extra_host + inputs;
+            usage.retained_host = job.retained + request.host_workspace + inputs;
             usage.retained_device = job.extra_device;
             resources.graphs.push_back(std::move(usage));
         }
@@ -198,6 +200,14 @@ std::vector<StageRam> retained_other_clips(const std::vector<MemoryWorkload>& wo
     return result;
 }
 
+uint64_t stage_vram_limit(uint64_t budget, const MemorySnapshot& available)
+{
+    // leave room for driver allocations during model loading and inference
+    const uint64_t reserve = std::min(available.vram_available / 20, 500 * kMiB);
+    const uint64_t limit = available.vram_available - reserve;
+    return budget ? std::min(budget, limit) : limit;
+}
+
 bool fits(const StageMemory& stage, uint64_t ram_budget, uint64_t vram_budget, const MemorySnapshot& available)
 {
     return (available.shared_heap ? stage.shared_ram : stage.ram) <= ram_budget && stage.vram <= vram_budget
@@ -221,7 +231,7 @@ struct StageMemoryInput
     AllocationLayout layout;
     std::vector<StageRequest> requests;
     const Lora* lora = nullptr;
-    std::map<int, std::vector<WeightAllocation>> weights;
+    std::map<std::pair<int, bool>, std::vector<WeightAllocation>> weights;
 
     uint64_t retained_ram = 0;
 };
@@ -229,7 +239,8 @@ struct StageMemoryInput
 static uint64_t stage_ram_limit(const MemoryPlan& plan, const StageMemoryInput& input, const MemorySnapshot& available)
 {
     const uint64_t retained = std::min(input.retained_ram, available.process_anonymous);
-    return std::min(plan.ram_budget, available.ram_available + retained);
+    const uint64_t other = available.process_anonymous - retained;
+    return std::min(plan.ram_budget - std::min(plan.ram_budget, other), available.ram_available + retained);
 }
 
 const char* component_name(Component component)
@@ -254,7 +265,8 @@ const char* component_name(Component component)
 
 static MemoryPlan::Stage place_stage(std::string& error, Component component, StageMemoryInput& input,
     const ncnn::VulkanDevice* device, uint64_t ram_budget, uint64_t vram_budget,
-    const MemorySnapshot& available, bool estimate, const StageMemory* previous = nullptr)
+    const MemorySnapshot& available, bool estimate, const StageMemory* previous = nullptr,
+    bool allow_linear = true)
 {
     MemoryPlan::Stage candidate;
     auto inventory = input.inventory;
@@ -262,6 +274,7 @@ static MemoryPlan::Stage place_stage(std::string& error, Component component, St
     const auto& requests = input.requests;
     const auto* lora = input.lora;
     uint64_t best_shortfall = UINT64_MAX, best_upload = UINT64_MAX, best_tiles = UINT64_MAX;
+    int linear_rows = 0;
     const auto consider = [&](int cap, int keep)
     {
         for (auto& node : inventory.nodes)
@@ -272,14 +285,16 @@ static MemoryPlan::Stage place_stage(std::string& error, Component component, St
             }
 
         // Cooperative fragment selection can depend on the row tile.
-        auto [weight_entry, new_weights] = input.weights.try_emplace(layout.ffn_weight_layout ? cap : 0);
-        auto& weights = weight_entry->second;
-        if (new_weights)
+        const auto key = std::make_pair(cap, linear_rows != 0);
+        auto weight_entry = input.weights.find(key);
+        if (weight_entry == input.weights.end())
         {
-            weights = model_weight_allocations(error, inventory, layout);
+            auto weights = model_weight_allocations(error, inventory, layout);
             if (!error.empty())
                 return;
+            weight_entry = input.weights.emplace(key, std::move(weights)).first;
         }
+        const auto& weights = weight_entry->second;
 
         // Tier limits change the workspace only when the residency of a
         // retained FFN binding changes. Reuse each distinct graph replay.
@@ -317,6 +332,7 @@ static MemoryPlan::Stage place_stage(std::string& error, Component component, St
             auto memory = placement(placement_info, resources, !resident, available.shared_heap);
             memory.vram_weight_limit = dev;
             memory.host_weight_limit = host;
+            memory.linear_rows = linear_rows;
             memory.ffn_rows = cap;
             memory.ffn_keep_weights = keep;
             memory.uploaded_bytes = placement_info.uploaded_bytes;
@@ -385,8 +401,19 @@ static MemoryPlan::Stage place_stage(std::string& error, Component component, St
     };
 
     if (previous)
+    {
+        linear_rows = previous->linear_rows;
+        if (linear_rows)
+            prepare_linear_projections(inventory, linear_rows);
         consider(previous->ffn_rows, previous->ffn_keep_weights);
-    else if (inventory.ffn_down_layers.empty())
+        if (!inventory.ffn_down_layers.empty() && (!candidate.selected.vram || candidate.selected.disk_weights > available.disk_available))
+        {
+            error.clear();
+            return place_stage(error, component, input, device, ram_budget, vram_budget, available, estimate);
+        }
+        return candidate;
+    }
+    if (inventory.ffn_down_layers.empty())
         consider(1024, 0);
     else
     {
@@ -414,6 +441,11 @@ static MemoryPlan::Stage place_stage(std::string& error, Component component, St
             return {};
         }
         const int full = int(std::min((rows + 3) / 4 * 4, max_tile));
+        if (allow_linear && layout.bf16)
+        {
+            linear_rows = int(rows);
+            prepare_linear_projections(inventory, linear_rows);
+        }
         // First record the fully paged minimum, then compare larger tiles
         // and both one-weight choices by actual upload bytes and dispatches.
         consider(std::min(full, 1024), 0);
@@ -442,11 +474,29 @@ static MemoryPlan::Stage place_stage(std::string& error, Component component, St
             }
         }
     }
+    // The original Gemm graph can fit with less activation storage.
+    if (linear_rows)
+    {
+        if (!error.empty() || !candidate.selected.vram || candidate.selected.disk_weights > available.disk_available)
+        {
+            error.clear();
+            return place_stage(error, component, input, device, ram_budget, vram_budget, available, estimate, nullptr, false);
+        }
+        if (estimate)
+        {
+            std::string plain_error;
+            const auto plain = place_stage(plain_error, component, input, device, ram_budget, vram_budget, available, true, nullptr, false);
+            if (plain_error.empty() && plain.minimum.vram && plain.minimum.vram < candidate.minimum.vram)
+                candidate.minimum = plain.minimum;
+        }
+    }
     return candidate;
 }
 
 struct ModelInventory
 {
+    std::shared_ptr<ncnn::Pipeline> adaln;
+    std::array<AllocationLayout, 2> layouts;
     std::array<std::optional<MemoryGraph>, kComponents> graphs;
     std::array<std::optional<MemoryPlan::Stage>, kComponents> stages;
 };
@@ -467,15 +517,21 @@ static MemoryPlan plan_attention_memory(std::string& error, const std::string& m
     result.scaled_fp16 = scaled_fp16;
     const uint64_t total_ram = available.ram_available + available.process_anonymous;
     result.ram_budget = ram_budget ? ram_budget : total_ram;
-    result.vram_budget = vram_budget ? vram_budget : available.vram_available;
+    result.vram_budget = estimate && vram_budget ? vram_budget : stage_vram_limit(vram_budget, available);
     const uint64_t preprocessing_limit = estimate ? result.ram_budget : std::min(result.ram_budget, total_ram);
     const auto retained = retained_other_clips(workloads);
     std::array<std::vector<StageRequest>, kComponents> requests;
-    std::array<AllocationLayout, 2> layouts = {
-        query_allocation_layout(device, false), query_allocation_layout(device, true, scaled_fp16)
-    };
+    auto layouts = models.layouts;
+    result.ffn = layouts[1].ffn;
+    result.adaln = models.adaln;
     if (attention)
     {
+        if (unpack_heads && attention->optimized.contiguous)
+        {
+            layouts[1].optimized_attention = attention_dispatch_limits(*attention, device, unpack_heads);
+            layouts[1].optimized_attention.tile = attention->optimized.tile;
+            layouts[1].optimized_attention.threads = attention->optimized.threads;
+        }
         if (attention->direct.pipeline(segmented))
             layouts[1].compact_attention = attention_dispatch_limits(*attention, device);
         layouts[1].direct_attention = scaled_attention
@@ -495,10 +551,10 @@ static MemoryPlan plan_attention_memory(std::string& error, const std::string& m
                 result.failure = "reference preprocessing exceeds the RAM budget";
         }
         const auto stage = [&](Component component, std::vector<GraphMemoryRequest> graphs, uint64_t current,
-                               uint64_t extra_host = 0, uint64_t extra_device = 0, bool rough = false)
+                               uint64_t load_inputs = 0, uint64_t extra_device = 0, bool rough = false)
         {
             const auto index = static_cast<size_t>(component);
-            requests[index].push_back({std::move(graphs), w.base_ram + other[index] + current, extra_host, extra_device, rough});
+            requests[index].push_back({std::move(graphs), w.base_ram + other[index] + current, load_inputs, extra_device, rough});
         };
         const uint64_t text = w.text_rows, width = w.width, height = w.height;
         const uint64_t h = height / kSpatialScale, x = width / kSpatialScale;
@@ -600,12 +656,25 @@ static MemoryPlan plan_attention_memory(std::string& error, const std::string& m
         const uint64_t video = reference_video + generated_video;
         const uint64_t audio = reference_audio + generated_audio;
         const uint64_t rows = text + video + audio;
-        const uint64_t times = w.modulation_rows;
         constexpr uint64_t position_stride = sizeof(double) * 3 + sizeof(int);
-        const uint64_t packed = (video * 4 * kVideoLatentChannels + audio * kAudioLatentChannels) * sizeof(float);
+        const uint64_t video_latent_bytes = generated_video * 4 * kVideoLatentChannels * sizeof(float);
+        const uint64_t packed = video_latent_bytes + image_latents + audio * kAudioLatentChannels * sizeof(float);
         const uint64_t layout_bytes = rows * position_stride;
-        result.preprocessing_ram = std::max(result.preprocessing_ram,
-            w.base_ram + other[static_cast<size_t>(transformer)] + image_latents + audio_latents + text_ram + 3 * packed + 2 * layout_bytes);
+        uint64_t keyframe_copy = 0, reference_axis = 0;
+        for (const auto& ref : w.references)
+        {
+            if (!ref.frames)
+                continue;
+            const uint64_t rw = ref.width / kSpatialScale, rh = ref.height / kSpatialScale;
+            reference_axis = std::max(reference_axis, (rw + rh) / 2);
+            if (workloads.size() > 1)
+                keyframe_copy = std::max(keyframe_copy, rw * rh * reference_latent_frames(ref.frames)
+                    * kVideoLatentChannels * sizeof(float));
+        }
+        const uint64_t packing = packed + video_latent_bytes + keyframe_copy;
+        const uint64_t layout_scratch = reference_audio * position_stride + ((x + h) / 2 + reference_axis) * sizeof(double);
+        result.preprocessing_ram = std::max(result.preprocessing_ram, w.base_ram + other[static_cast<size_t>(transformer)]
+            + image_latents + audio_latents + text_ram + layout_bytes + std::max(packing, layout_scratch));
         if (result.preprocessing_ram > preprocessing_limit)
         {
             result.feasible = false;
@@ -613,33 +682,20 @@ static MemoryPlan plan_attention_memory(std::string& error, const std::string& m
                 result.failure = "latent packing and reference preprocessing exceed the RAM budget";
         }
 
-        uint64_t kv_pool = 0, prefix = 0, audio_prefix = 0, kv_bytes = 0;
+        uint64_t kv_pool = 0, prefix = 0, audio_prefix = 0;
         const bool rough = w.rough_mode && w.steps > 2;
         if (rough)
         {
             prefix = text + (w.rough_mode >= 2 ? reference_video : 0);
             audio_prefix = w.rough_mode >= 2 ? reference_audio : 0;
-            const auto& layout = layouts[1];
-            AllocationPool cache(error, 16 * kMiB, layout);
-            for (int block = 0; block < kDiTBlocks; block++)
-                for (int operand = 0; operand < 2; operand++)
-                    for (uint64_t count : {prefix, audio_prefix})
-                    {
-                        if (!count)
-                            continue;
-                        const uint64_t bytes = MemoryShape { {kDiTHeadWidth, count, kDiTHeads}, 2 }.storage_bytes(error);
-                        kv_bytes += aligned_memory_bytes(error, bytes, layout.buffer_alignment);
-                        cache.allocate(error, bytes);
-                    }
-            kv_pool = cache.allocated_bytes();
+            kv_pool = ReferenceKVCache::pool_bytes(error, layouts[1], prefix, audio_prefix);
             if (!error.empty())
                 return {};
-            result.kv_bytes = std::max(result.kv_bytes, kv_bytes);
-            if (kv_bytes > uint64_t(w.kv_cache_mib) * kMiB)
+            if (kv_pool > uint64_t(w.kv_cache_mib) * kMiB)
             {
                 result.feasible = false;
                 if (result.failure.empty())
-                    result.failure = "rough K/V requires --kv-cache-mib " + std::to_string(mib(kv_bytes));
+                    result.failure = "rough K/V requires --kv-cache-mib " + std::to_string(mib(kv_pool));
             }
         }
 
@@ -657,7 +713,9 @@ static MemoryPlan plan_attention_memory(std::string& error, const std::string& m
             const bool reuse = shape.second;
             auto dit = call({ { "video", {4 * kVideoLatentChannels, video} }, { "audio", {kAudioLatentChannels, audio} },
                 { "text", {5120, text} }, { "adaln_selector", {times * 3, rows} }, { "time_selector", {times, rows} },
-                { "cos", {96, rows, 1} }, { "sin", {96, rows, 1} } }, { "video_velocity", "audio_velocity" });
+                { "cos", {kDiTRotaryWidth, rows, 1} }, { "sin", {kDiTRotaryWidth, rows, 1} } }, { "video_velocity", "audio_velocity" });
+            // Inputs own the selectors and modulation tables. Row times remain live during extraction.
+            dit.host_workspace = layout_bytes + (rows + times) * sizeof(float);
             dit.executions = executions;
             dit.raw_inputs = { "video", "audio" };
             for (int i = 0; i < kDiTBlocks; i++)
@@ -677,6 +735,11 @@ static MemoryPlan plan_attention_memory(std::string& error, const std::string& m
                 const uint64_t active_audio = audio - audio_prefix;
                 const uint64_t active = active_video + active_audio;
                 const uint64_t queries = (active + 3) / 4 * 4;
+                // Gathered positions coexist with the full RoPE tables. Video and unpadded
+                // audio are views of the packed latents, and text stays live for refresh.
+                dit.host_workspace += text_ram + rows * 2 * kDiTRotaryWidth * sizeof(float)
+                    + (video - active_video) * 4 * kVideoLatentChannels * sizeof(float)
+                    + (queries == active ? audio_prefix : audio) * kAudioLatentChannels * sizeof(float);
                 dit.kv_full_rows = rows;
                 dit.kv_active_video = active_video;
                 dit.kv_active_audio = active_audio;
@@ -690,13 +753,10 @@ static MemoryPlan plan_attention_memory(std::string& error, const std::string& m
             dit_calls.push_back(std::move(dit));
         }
 
-        const uint64_t rough_host = rough ? rows * (96 * 2 + times * 4) * sizeof(float) : 0;
-        stage(transformer, std::move(dit_calls), packed + layout_bytes + text_ram + image_latents + audio_latents,
-            packed + rough_host, kv_pool, rough);
+        stage(transformer, std::move(dit_calls), image_latents + audio_latents, text_ram, kv_pool, rough);
 
         const uint64_t audio_frames = w.audio_frames;
         const uint64_t samples = audio_frames * kAudioHop;
-        const uint64_t video_latent_bytes = generated_video * 4 * kVideoLatentChannels * sizeof(float);
         stage(Component::AudioDecoder, { call({ {"in0", {audio_frames, 1, kAudioLatentChannels}} }) },
             video_latent_bytes + audio * kAudioLatentChannels * sizeof(float) + samples * sizeof(float));
 
@@ -758,7 +818,7 @@ static MemoryPlan plan_attention_memory(std::string& error, const std::string& m
             auto inventory = inspect ? base : *models.graphs[i];
             if (transformer)
                 prepare_transformer_graph(error, inventory, requests[i].front().rough, 1024, 3, segmented,
-                    attention && attention->pack_keys_values(), scaled_fp16);
+                    attention && attention->pack_keys_values(), bool(result.adaln));
             if (error.empty() && inspect && layout.gemm_scaled_fp16)
                 inspect_gemm_weights(error, prefix + ".ncnn.bin", inventory, spans, layout,
                     [&](uint64_t offset, void* data) { return !lora || lora->patch_weight(component, offset, data); });
@@ -777,12 +837,11 @@ static MemoryPlan plan_attention_memory(std::string& error, const std::string& m
             input->layout = std::move(layout);
             input->requests = std::move(requests[i]);
             input->lora = lora;
-            input->retained_ram = input->requests.front().retained;
+            input->retained_ram = input->requests.front().retained + input->requests.front().load_inputs;
             for (const auto& job : input->requests)
-                input->retained_ram = std::min(input->retained_ram, job.retained);
+                input->retained_ram = std::min(input->retained_ram, job.retained + job.load_inputs);
             const uint64_t ram = estimate ? result.ram_budget : stage_ram_limit(result, *input, available);
-            const uint64_t vram = estimate ? result.vram_budget : std::min(result.vram_budget, available.vram_available);
-            candidate = place_stage(error, component, *input, device, ram, vram, available, estimate);
+            candidate = place_stage(error, component, *input, device, ram, result.vram_budget, available, estimate);
             if (!error.empty())
                 return {};
             if (transformer)
@@ -833,6 +892,8 @@ static MemoryPlan plan_precision_memory(std::string& error, const std::string& m
     const std::vector<MemoryWorkload>& workloads, uint64_t ram_budget, uint64_t vram_budget, bool estimate,
     const AttentionKernels* attention, const MemorySnapshot& available, bool scaled_fp16, ModelInventory& models)
 {
+    // share allocation queries and projection pipelines across head counts
+    models.layouts = { query_allocation_layout(device, false), query_allocation_layout(device, true, scaled_fp16) };
     const bool scaled_attention = scaled_fp16 && attention && attention->convert_fp16;
     const bool large_groups = scaled_attention && attention->supports_segmented(0, true)
         && std::any_of(workloads.begin(), workloads.end(), [](const MemoryWorkload& workload)
@@ -930,13 +991,14 @@ MemoryPlan plan_memory(std::string& error, const std::string& model, const ncnn:
     const bool scaled_fp16 = (attention && attention->convert_fp16)
         || (!supports_native_bf16_cooperative_matrix(info) && info.support_fp16_arithmetic() && info.support_cooperative_matrix());
     ModelInventory models;
+    models.adaln = create_adaln_pipeline(device);
     auto preferred = plan_precision_memory(error, model, device, workloads, ram_budget, vram_budget, estimate,
         attention, available, scaled_fp16, models);
     if (!scaled_fp16)
         return preferred;
 
-    const auto preferred_cost = paging_cost(preferred);
-    if (preferred.feasible && error.empty() && !estimate && !preferred_cost.first && !preferred_cost.second)
+    // A smaller upload alone does not justify losing cooperative matrix projections.
+    if (preferred.feasible && error.empty() && !estimate)
         return preferred;
 
     std::string compact_error;
@@ -945,7 +1007,7 @@ MemoryPlan plan_memory(std::string& error, const std::string& model, const ncnn:
     if (!compact_error.empty())
         return preferred;
 
-    const bool use_compact = compact.feasible && (!preferred.feasible || !error.empty() || paging_cost(compact) < preferred_cost);
+    const bool use_compact = compact.feasible && (!preferred.feasible || !error.empty());
     auto& selected = use_compact ? compact : preferred;
     const auto& alternate = use_compact ? preferred : compact;
     if (estimate)
@@ -968,7 +1030,7 @@ bool stage_memory_fits(const MemoryPlan& plan, Component component, const Memory
 {
     const auto& stage = plan.stages[static_cast<size_t>(component)];
     const uint64_t ram = stage.input ? stage_ram_limit(plan, *stage.input, available) : plan.ram_budget;
-    return fits(stage.selected, ram, std::min(plan.vram_budget, available.vram_available), available)
+    return fits(stage.selected, ram, stage_vram_limit(plan.vram_budget, available), available)
         && stage.selected.disk_weights <= available.disk_available;
 }
 
@@ -977,7 +1039,7 @@ StageMemory replan_stage(std::string& error, const MemoryPlan& plan, Component c
 {
     const auto& stage = plan.stages[static_cast<size_t>(component)];
     const uint64_t ram = stage.input ? stage_ram_limit(plan, *stage.input, available) : plan.ram_budget;
-    const uint64_t vram = std::min(plan.vram_budget, available.vram_available);
+    const uint64_t vram = stage_vram_limit(plan.vram_budget, available);
     auto candidate = stage.input
         ? place_stage(error, component, *stage.input, device, ram, vram, available, false, &stage.selected)
         : stage;

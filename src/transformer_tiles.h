@@ -7,13 +7,15 @@
 namespace ncnn
 {
 class Net;
+class Pipeline;
 }
 
 namespace h3
 {
 struct AttentionKernels;
+struct FfnKernels;
 constexpr int kTransformerTileRows = 1024;
-bool register_transformer_tiles(ncnn::Net& net, AttentionKernels* kernels = nullptr);
+bool register_transformer_tiles(ncnn::Net& net, AttentionKernels* kernels, FfnKernels* ffn, ncnn::Pipeline* adaln);
 
 inline std::string tile_input_name(const std::string& layer, size_t index)
 {

@@ -3,12 +3,12 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <memory>
 
 namespace ncnn
 {
 class GpuInfo;
 class Net;
-class Option;
 class VulkanDevice;
 }
 
@@ -23,14 +23,20 @@ inline int ffn_tile_rows(int rows, int cap, uint64_t width, uint64_t max_range)
     return rows <= cap ? rows : cap / 4 * 4;
 }
 
+struct FfnKernels;
+enum class ProjectionKind { Linear, Heads, Gate, Down, Panel, Adapter };
+
 struct FfnWeightLayout
 {
     int columns = 0;
     int conversion_row_alignment = 0;
     bool scaled_fp16 = false;
+    int hidden_row_alignment = 1;
+    bool cm2 = false;
+    bool cooperative = false;
 };
 bool supports_native_bf16_cooperative_matrix(const ncnn::GpuInfo& info);
-FfnWeightLayout ffn_weight_layout(const ncnn::VulkanDevice* device, const ncnn::Option& opt,
-    int rows, int k, int n, bool gate, bool live, bool scaled_fp16);
-bool register_h3ffn(ncnn::Net& net);
+std::shared_ptr<FfnKernels> create_ffn_kernels(const ncnn::VulkanDevice* device, bool scaled_fp16);
+FfnWeightLayout ffn_weight_layout(FfnKernels& kernels, int rows, int k, int n, ProjectionKind kind, bool live);
+bool register_h3ffn(ncnn::Net& net, FfnKernels* kernels);
 }

@@ -11,6 +11,15 @@ class VulkanDevice;
 }
 namespace h3
 {
+enum AttentionLayoutMode
+{
+    CopyHeads,
+    PermuteHeads,
+    MergeHeads,
+    ViewHeads,
+    RotateHeads
+};
+
 struct AttentionKernels;
 void create_attention_layout(AttentionKernels& kernels, const ncnn::VulkanDevice* device, const ncnn::Option& opt);
 bool register_attention_layout(ncnn::Net& net, AttentionKernels* kernels);

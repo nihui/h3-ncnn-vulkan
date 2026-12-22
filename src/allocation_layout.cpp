@@ -5,7 +5,6 @@
 #include <gpu.h>
 #include <map>
 #include <numeric>
-#include <option.h>
 
 namespace h3
 {
@@ -70,6 +69,14 @@ AllocationLayout query_allocation_layout(const ncnn::VulkanDevice* device, bool 
     result.max_buffer_size = info.max_buffer_size();
     result.max_memory_allocation = info.max_memory_allocation_size();
     result.discrete = info.type() == 0;
+    const auto& memory = info.physicalDeviceMemoryProperties();
+    result.mapped_stream_weights = true;
+    for (uint32_t i = 0; i < memory.memoryTypeCount; i++)
+    {
+        const auto flags = memory.memoryTypes[i].propertyFlags;
+        if ((flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) && !(flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT))
+            result.mapped_stream_weights = false;
+    }
     result.buffer_alignment = info.buffer_offset_alignment();
     if (info.type() == 1)
     {
@@ -89,24 +96,12 @@ AllocationLayout query_allocation_layout(const ncnn::VulkanDevice* device, bool 
     const uint32_t reduction = VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT;
     result.subgroup_reductions = info.subgroup_size() >= 4 && info.subgroup_size() <= 128
         && (info.support_subgroup_ops() & reduction) == reduction;
+    result.norm_reduction_size = info.prefer_shader_local_memory() ? 128 : std::clamp(info.subgroup_size(), 64u, 128u);
+    result.min_subgroup_size = std::max(2u, info.min_subgroup_size());
     const bool native_bf16 = bf16 && supports_native_bf16_cooperative_matrix(info);
     const bool cooperative = native_bf16 && info.vendor_id() != 0x5143;
-    const bool ffn_emulation = scaled_fp16 && bf16 && !native_bf16
-        && info.support_fp16_arithmetic() && info.support_cooperative_matrix();
-    if (cooperative || ffn_emulation)
-    {
-        ncnn::Option opt;
-        opt.use_vulkan_compute = true;
-        opt.use_bf16_packed = info.support_bf16_packed();
-        opt.use_bf16_storage = info.support_bf16_storage();
-        opt.use_fp16_packed = false;
-        opt.use_fp16_storage = false;
-        opt.use_fp16_arithmetic = false;
-        result.ffn_weight_layout = [device, opt, ffn_emulation](int rows, int k, int n, bool gate, bool live)
-        {
-            return ffn_weight_layout(device, opt, rows, k, n, gate, live, ffn_emulation);
-        };
-    }
+    if (bf16)
+        result.ffn = create_ffn_kernels(device, scaled_fp16);
     result.flash_output_limit = flash_attention_tile(device, bf16).output_limit;
     result.gemm_scaled_fp16 = bf16 && !cooperative && info.vendor_id() != 0x5143
         && (info.support_bf16_packed() || info.support_bf16_storage())

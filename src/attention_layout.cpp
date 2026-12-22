@@ -25,18 +25,32 @@ void create_attention_layout(AttentionKernels& kernels, const ncnn::VulkanDevice
     if (ncnn::compile_spirv_module(attention_layout_shader, opt, spirv) || spirv.empty())
         return;
 
-    for (unsigned permute = 0; permute < 2; permute++)
+    for (unsigned mode = CopyHeads; mode <= MergeHeads; mode++)
     {
         auto pipeline = std::make_unique<ncnn::Pipeline>(device);
         std::vector<ncnn::vk_specialization_type> specs(1);
-        specs[0].u32 = permute;
+        specs[0].u32 = mode;
         pipeline->set_local_size_xyz(16, 4, 1);
         if (pipeline->create(spirv.data(), spirv.size() * sizeof(uint32_t), specs)
             || pipeline->local_size_x() != 16 || pipeline->local_size_y() != 4 || pipeline->local_size_z() != 1
-            || pipeline->shader_info().binding_count != 3 || pipeline->shader_info().push_constant_count != 11)
+            || pipeline->shader_info().binding_count != 2 || pipeline->shader_info().push_constant_count != 7)
             return;
-        (permute ? kernels.permute : kernels.concat) = std::move(pipeline);
+        if (mode == MergeHeads)
+            kernels.merge = std::move(pipeline);
+        else
+            (mode ? kernels.permute : kernels.copy_rows) = std::move(pipeline);
     }
+
+    spirv.clear();
+    if (ncnn::compile_spirv_module(attention_rope_shader, opt, spirv) || spirv.empty())
+        return;
+    auto pipeline = std::make_unique<ncnn::Pipeline>(device);
+    pipeline->set_local_size_xyz(16, 4, 1);
+    if (pipeline->create(spirv.data(), spirv.size() * sizeof(uint32_t), {})
+        || pipeline->local_size_x() != 16 || pipeline->local_size_y() != 4 || pipeline->local_size_z() != 1
+        || pipeline->shader_info().binding_count != 4 || pipeline->shader_info().push_constant_count != 3)
+        return;
+    kernels.rope = std::move(pipeline);
 }
 
 namespace
@@ -62,38 +76,42 @@ bool layout_binding(ncnn::VkMat& x, uint32_t& base, const VkPhysicalDeviceLimits
     return true;
 }
 
-int write_layout(const AttentionKernels& kernels, const ncnn::VulkanDevice* device, bool permute, const ncnn::VkMat& a,
-    const ncnn::VkMat& b, int first_row, int rows, ncnn::VkMat& out, ncnn::VkCompute& cmd, const ncnn::Option& opt)
+int write_layout(const AttentionKernels& kernels, const ncnn::VulkanDevice* device, int mode, const ncnn::VkMat& a,
+    int first_row, int rows, ncnn::VkMat& out, ncnn::VkCompute& cmd, const ncnn::Option& opt)
 {
-    out.create(kDiTHeadWidth, rows, kDiTHeads, size_t(2), 1, opt.blob_vkallocator);
+    const bool permute = mode == PermuteHeads;
+    const bool merge = mode == MergeHeads;
+    const int pack = rows % 4 == 0 ? 4 : 1;
+    if (merge)
+        out.create(kDiTHeadWidth * kDiTHeads, rows / pack, size_t(2 * pack), pack, opt.blob_vkallocator);
+    else
+        out.create(kDiTHeadWidth, rows, kDiTHeads, size_t(2), 1, opt.blob_vkallocator);
     if (out.empty())
         return -100;
     const auto& limits = device->info.physicalDeviceProperties().limits;
     ncnn::VkMat dispatch;
     dispatch.w = kDiTHeadWidth / 8;
-    dispatch.c = permute ? kDiTHeads : kDiTHeads / 4;
+    dispatch.c = kDiTHeads;
 
-    std::vector<ncnn::VkMat> bindings = { a, b, out };
-    std::vector<ncnn::vk_constant_type> constants(11);
+    std::vector<ncnn::VkMat> bindings = { a, out };
+    std::vector<ncnn::vk_constant_type> constants(7);
     constants[0].u32 = rows;
-    constants[1].u32 = a.w;
-    constants[2].u32 = uint32_t(a.cstep);
-    constants[3].u32 = uint32_t(b.cstep);
-    constants[4].u32 = uint32_t(out.cstep);
-    constants[5].u32 = a.elempack;
-    constants[6].u32 = b.elempack;
+    constants[1].u32 = uint32_t(a.cstep);
+    constants[2].u32 = uint32_t(out.cstep);
+    constants[3].u32 = merge ? pack : a.elempack;
     for (size_t i = 0; i < bindings.size(); i++)
-        if (!layout_binding(bindings[i], constants[7 + i].u32, limits))
+        if (!layout_binding(bindings[i], constants[4 + i].u32, limits))
             return -1;
     if (first_row)
-        constants[7].u32 += uint32_t(size_t(first_row) * a.w * a.elempack / 8);
-    const int grid_rows = permute ? a.c : rows;
+        constants[4].u32 += uint32_t(size_t(first_row) * a.w / 8);
+    const auto& pipeline = merge ? kernels.merge : permute ? kernels.permute : kernels.copy_rows;
+    const int grid_rows = merge ? rows / pack : permute ? a.c : rows;
     const int max_rows = int(std::min<uint64_t>(uint64_t(limits.maxComputeWorkGroupCount[1]) * 4, INT_MAX));
     for (int y = 0; y < grid_rows; y += dispatch.h)
     {
         dispatch.h = std::min(grid_rows - y, max_rows);
-        constants[10].u32 = y;
-        cmd.record_pipeline((permute ? kernels.permute : kernels.concat).get(), bindings, constants, dispatch);
+        constants[6].u32 = y;
+        cmd.record_pipeline(pipeline.get(), bindings, constants, dispatch);
     }
     return 0;
 }
@@ -111,28 +129,75 @@ public:
 
     int load_param(const ncnn::ParamDict& pd) override
     {
-        permute_ = pd.get(1, 0) != 0;
-        return pd.get(0, -1) == 2 && kernels_ && kernels_->permute && kernels_->concat ? 0 : -1;
+        mode_ = pd.get(1, 0);
+        return mode_ >= PermuteHeads && mode_ <= RotateHeads && kernels_ && kernels_->pack_keys_values() ? 0 : -1;
     }
 
     int forward(const std::vector<ncnn::VkMat>& in, std::vector<ncnn::VkMat>& out, ncnn::VkCompute& cmd,
         const ncnn::Option& opt) const override
     {
-        if (in.size() != size_t(permute_ ? 1 : 2) || out.size() != 1 || !layout_tensor(in[0]))
+        if (in.empty() || out.size() != 1)
             return -1;
         const auto& a = in[0];
-        const auto& b = permute_ ? a : in[1];
-        const int rows = permute_ ? a.c * a.elempack : a.h;
-        if (permute_ ? a.w != kDiTHeadWidth || a.h != kDiTHeads
-                     : !layout_tensor(b) || a.w != 96 || b.w != 32
-                         || a.c * a.elempack != kDiTHeads || b.c * b.elempack != kDiTHeads || b.h != rows)
+        if (mode_ == ViewHeads)
+        {
+            if (a.dims != 2 || a.n != 1 || a.w != kDiTHeads * kDiTHeadWidth || a.elembits() != 16)
+                return -1;
+            auto& view = out[0];
+            view = a;
+            view.dims = 3;
+            view.c = a.h;
+            view.h = kDiTHeads;
+            view.w = kDiTHeadWidth;
+            view.cstep = a.w;
+            return 0;
+        }
+        if (!layout_tensor(a))
             return -1;
-        return write_layout(*kernels_, vkdev, permute_, a, b, 0, rows, out[0], cmd, opt);
+        if (mode_ == MergeHeads)
+        {
+            if (a.w != kDiTHeadWidth || a.c != kDiTHeads || a.elempack != 1)
+                return -1;
+            return write_layout(*kernels_, vkdev, MergeHeads, a, 0, a.h, out[0], cmd, opt);
+        }
+        if (a.w != kDiTHeadWidth || a.h != kDiTHeads)
+            return -1;
+        const int rows = a.c * a.elempack;
+        if (mode_ == PermuteHeads)
+            return write_layout(*kernels_, vkdev, mode_, a, 0, rows, out[0], cmd, opt);
+
+        if (in.size() != 3)
+            return -1;
+        for (int i = 1; i < 3; i++)
+            if (!layout_tensor(in[i]) || in[i].w != kDiTRotaryWidth || in[i].h != rows || in[i].c != 1 || in[i].elempack != 1)
+                return -1;
+        out[0].create(kDiTHeadWidth, rows, kDiTHeads, size_t(2), 1, opt.blob_vkallocator);
+        if (out[0].empty())
+            return -100;
+        const auto& limits = vkdev->info.physicalDeviceProperties().limits;
+        std::vector<ncnn::VkMat> bindings = { a, in[1], in[2], out[0] };
+        for (const auto& x : bindings)
+            if (x.buffer_capacity() > limits.maxStorageBufferRange || x.buffer_offset() % limits.minStorageBufferOffsetAlignment)
+                return -1;
+        ncnn::VkMat dispatch;
+        dispatch.w = kDiTHeadWidth / 8;
+        dispatch.c = kDiTHeads;
+        std::vector<ncnn::vk_constant_type> constants(3);
+        constants[0].i = rows;
+        constants[1].i = a.elempack;
+        const int max_rows = int(std::min<uint64_t>(uint64_t(limits.maxComputeWorkGroupCount[1]) * 4, INT_MAX));
+        for (int y = 0; y < a.c; y += dispatch.h)
+        {
+            dispatch.h = std::min(a.c - y, max_rows);
+            constants[2].i = y;
+            cmd.record_pipeline(kernels_->rope.get(), bindings, constants, dispatch);
+        }
+        return 0;
     }
 
 private:
     AttentionKernels* kernels_;
-    bool permute_ = false;
+    int mode_ = CopyHeads;
 };
 
 ncnn::Layer* create_layout(void* kernels)
@@ -144,9 +209,9 @@ ncnn::Layer* create_layout(void* kernels)
 bool store_attention_rows(const AttentionKernels& kernels, const ncnn::VulkanDevice* device, const ncnn::VkMat& input,
     int first, int rows, ncnn::VkMat& out, ncnn::VkCompute& cmd, const ncnn::Option& opt)
 {
-    return layout_tensor(input) && input.w == kDiTHeadWidth && input.c * input.elempack == kDiTHeads
+    return layout_tensor(input) && input.elempack == 1 && input.w == kDiTHeadWidth && input.c == kDiTHeads
         && first >= 0 && rows > 0 && first <= input.h - rows
-        && write_layout(kernels, device, false, input, input, first, rows, out, cmd, opt) == 0;
+        && write_layout(kernels, device, CopyHeads, input, first, rows, out, cmd, opt) == 0;
 }
 
 bool register_attention_layout(ncnn::Net& net, AttentionKernels* kernels)

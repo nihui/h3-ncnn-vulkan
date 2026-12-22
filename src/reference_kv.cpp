@@ -2,6 +2,7 @@
 #include "reference_kv.h"
 #include "attention_layout.h"
 #include "attention_tiles.h"
+#include "memory_budget.h"
 
 #include <command.h>
 #include <layer.h>
@@ -16,6 +17,8 @@ namespace h3
 {
 namespace
 {
+constexpr size_t cache_block_size = 16 * kMiB;
+
 class CacheLayer : public ncnn::Layer
 {
 public:
@@ -129,6 +132,23 @@ bool ReferenceKVCache::register_layer(ncnn::Net& net)
     return net.register_custom_layer("H3ReferenceKV", create_cache_layer, nullptr, this) == 0;
 }
 
+uint64_t ReferenceKVCache::pool_bytes(std::string& error, const AllocationLayout& layout, uint64_t prefix, uint64_t audio)
+{
+    AllocationPool pool(error, cache_block_size, layout);
+    for (int block = 0; block < kDiTBlocks; block++)
+        for (int operand = 0; operand < 2; operand++)
+            for (uint64_t rows : { prefix, audio })
+            {
+                if (!rows)
+                    continue;
+                const MemoryShape tensor { { kDiTHeadWidth, rows, kDiTHeads }, 2 };
+                pool.allocate(error, tensor.storage_bytes(error));
+                if (!error.empty())
+                    return 0;
+            }
+    return pool.allocated_bytes();
+}
+
 bool ReferenceKVCache::begin(std::string& error, const ncnn::VulkanDevice* device, int step, int prefix_rows,
     int active_video, int cached_audio, int active_audio)
 {
@@ -148,17 +168,20 @@ bool ReferenceKVCache::begin(std::string& error, const ncnn::VulkanDevice* devic
     }
     if (!reuse_)
     {
-        const uint64_t payload = uint64_t(prefix_rows + cached_audio) * kDiTBlocks * (2 * kDiTHeads * kDiTHeadWidth * 2);
-        if (payload > limit_)
-        {
-            error = "rough K/V needs at least " + std::to_string((payload + kMiB - 1) / kMiB)
-                + " MiB. Increase --kv-cache-mib or use --rough-mode 0";
-            return false;
-        }
         entries_ = {};
-        bytes_ = 0;
-        if (!allocator_)
-            allocator_ = std::make_unique<ncnn::VkBlobAllocator>(device);
+        if (!allocator_ || shape != shape_)
+        {
+            bytes_ = pool_bytes(error, query_allocation_layout(device, false), prefix_rows, cached_audio);
+            if (!error.empty())
+                return false;
+            if (bytes_ > limit_)
+            {
+                error = "rough K/V needs at least " + std::to_string((bytes_ + kMiB - 1) / kMiB)
+                    + " MiB. Increase --kv-cache-mib or use --rough-mode 0";
+                return false;
+            }
+            allocator_ = std::make_unique<ncnn::VkBlobAllocator>(device, cache_block_size);
+        }
         shape_ = shape;
         refreshed_ = step;
     }
@@ -191,7 +214,7 @@ bool ReferenceKVCache::finish(std::string& error)
     visited_ = -1;
     ready_ = true;
     if (!reuse_)
-        std::fprintf(stderr, "rough K/V reserved %.1f MiB of tensor buffers\n", (double)bytes_ / kMiB);
+        std::fprintf(stderr, "rough K/V pool %.1f MiB\n", (double)bytes_ / kMiB);
     return true;
 }
 
@@ -247,14 +270,6 @@ int ReferenceKVCache::prepare(int index, const ncnn::VkMat& key, const ncnn::VkM
                 || (reference_audio && !capture_rows(crop, input, prefix + video, reference_audio,
                                            entry.reference_audio[i], pack_reference, layout, command, store)))
                 return -100;
-            bytes_ += entry.prefix[i].buffer_capacity();
-            if (reference_audio)
-                bytes_ += entry.reference_audio[i].buffer_capacity();
-            if (bytes_ > limit_)
-            {
-                std::fprintf(stderr, "rough K/V buffers exceeded --kv-cache-mib after allocation\n");
-                return -100;
-            }
         }
         else if (entry.prefix[i].empty() || (reference_audio && entry.reference_audio[i].empty()))
             return -1;

@@ -41,7 +41,7 @@ layout(push_constant) uniform parameter
     int GK;
     int GN;
     int GM;
-    int first_in;
+    int head_width;
     int first_out;
     int A_elempack;
     int out_elempack;

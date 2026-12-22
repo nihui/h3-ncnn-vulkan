@@ -29,8 +29,6 @@ struct MemorySnapshot
     uint64_t process_resident = 0;
     uint64_t process_anonymous = 0;
     uint64_t vram_available = 0;
-    uint64_t device_usage = 0;
-    uint64_t device_budget = 0;
     uint64_t host_visible_available = UINT64_MAX;
     bool shared_heap = false;
     uint64_t disk_available = UINT64_MAX;

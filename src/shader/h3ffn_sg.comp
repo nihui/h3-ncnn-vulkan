@@ -6,6 +6,7 @@
 
 layout(constant_id = 0) const uint subgroup_size = 32;
 layout(constant_id = 1) const uint full_subgroup = 0;
+layout(constant_id = 2) const uint groups_m = 8;
 
 layout(binding = 0) readonly buffer Input { sfpvec4 x[]; };
 layout(binding = 1) readonly buffer Weight { sfpvec4 weight[]; };
@@ -16,7 +17,7 @@ layout(push_constant) uniform parameter
     int k;
     int n;
     int rows;
-    int first_in;
+    int head_width;
     int first_out;
     int in_pack;
     int out_pack;
@@ -60,16 +61,19 @@ afpmat4 load_input(int row, int k)
 
     if (p.in_pack == 4)
     {
-        int index = ((p.first_in + row) / 4) * p.k + k;
+        int index = (row / 4) * p.k + k;
         for (int i = 0; i < 4; i++)
             a[i] = buffer_ld4(x, index + i);
         return a;
     }
 
+    int width = p.head_width == 0 ? p.k : p.head_width;
+    int stride = width / 4;
+    int base = p.head_width == 0 ? row * stride + k / 4 : (k / width * p.rows + row) * stride + k % width / 4;
     for (int i = 0; i < 4; i++)
     {
         if (row + i < p.rows)
-            a[i] = buffer_ld4(x, ((p.first_in + row + i) * (p.k / 4)) + k / 4);
+            a[i] = buffer_ld4(x, base + i * stride);
     }
     return transpose(a);
 }
@@ -181,10 +185,10 @@ void main()
 {
     const bool full = full_subgroup != 0 || (gl_NumSubgroups == 1u && gl_SubgroupSize == subgroup_size);
     const int lane = int(full ? gl_SubgroupInvocationID : gl_LocalInvocationIndex);
-    const int groups_n = int(subgroup_size / 8);
+    const int groups_n = int(subgroup_size / groups_m);
     int row_group = lane / groups_n;
     int col_group = lane % groups_n;
-    int row = (int(gl_WorkGroupID.y) * 8 + row_group) * 4;
+    int row = (int(gl_WorkGroupID.y) * int(groups_m) + row_group) * 4;
     int col = (int(gl_WorkGroupID.x) * groups_n + col_group) * 4;
 
     afpmat4 up = afpmat4(0.f);
@@ -207,7 +211,7 @@ void main()
 #endif
         if (k < p.k && row < p.rows && p.in_pack == 4)
         {
-            int index = ((p.first_in + row) / 4) * p.k + k;
+            int index = (row / 4) * p.k + k;
             for (int j = 0; j < 4; j++)
                 a[j] = buffer_sm4(x, index + j);
         }

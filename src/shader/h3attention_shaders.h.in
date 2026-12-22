@@ -21,6 +21,8 @@ const char* const attention_sg_fallback_shaders[2] = {
     R"h3glsl(@h3attention_sg_fallback@)h3glsl",
     R"h3glsl(@h3attention_sg_fallback_segmented@)h3glsl",
 };
+const char* const attention_cm2_shaders[2] = { R"h3glsl(@h3attention_cm2@)h3glsl", nullptr };
+const char* const attention_transposed_shaders[2] = { R"h3glsl(@h3attention_cm_transposed@)h3glsl", nullptr };
 const char* const attention_cm_shaders[2] = {
     R"h3glsl(@h3attention_cm@)h3glsl",
     R"h3glsl(@h3attention_cm_segmented@)h3glsl",

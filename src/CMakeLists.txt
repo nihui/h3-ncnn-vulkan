@@ -14,6 +14,7 @@ add_executable(h3-ncnn-vulkan
     main.cpp
     models.cpp
     snake.cpp
+    h3adaln.cpp
     h3ffn.cpp
     lora.cpp
     safetensors.cpp
@@ -45,9 +46,9 @@ add_executable(h3-ncnn-vulkan
     reference_input.cpp
     pipeline.cpp)
 # Embed the GLSL sources so installed binaries can compile for the selected device.
-foreach(shader h3ffn h3ffn_sg h3ffn_cm h3ffn_cm_packed_a h3ffn_bf16s_cm h3ffn_convert_fp16 h3ffn_pack_bf16
+foreach(shader h3adaln h3ffn h3ffn_sg h3ffn_cm h3ffn_cm2 h3ffn_cm_packed_a h3ffn_bf16s_cm h3ffn_convert_fp16 h3ffn_pack_bf16
         h3attention h3attention_sg h3attention_cm h3attention_bf16s_cm
-        h3attention_layout h3attention_convert_fp16)
+        h3attention_layout h3attention_rope h3attention_convert_fp16 h3attention_cm_transposed h3attention_cm2)
     set(source "${CMAKE_CURRENT_SOURCE_DIR}/shader/${shader}.comp")
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${source}")
     file(READ "${source}" ${shader})
@@ -68,7 +69,10 @@ foreach(shader h3ffn h3ffn_sg h3ffn_cm)
     h3_shader_variant(${shader}_lora ${shader} H3FFN_LORA)
     h3_shader_variant(${shader}_gate_lora ${shader} H3FFN_GATE H3FFN_LORA)
 endforeach()
+h3_shader_variant(h3ffn_cm2_gate h3ffn_cm2 H3FFN_GATE)
 h3_shader_variant(h3ffn_cm_packed_a_gate h3ffn_cm_packed_a H3FFN_GATE)
+h3_shader_variant(h3ffn_bf16s_cm_gate h3ffn_bf16s_cm H3FFN_GATE)
+h3_shader_variant(h3ffn_bf16s_cm_gate_single h3ffn_bf16s_cm H3FFN_GATE H3FFN_SINGLE_SUBGROUP)
 h3_shader_variant(h3ffn_bf16s_cm_single h3ffn_bf16s_cm H3FFN_SINGLE_SUBGROUP)
 
 foreach(shader h3attention h3attention_sg h3attention_cm h3attention_bf16s_cm)
@@ -84,6 +88,7 @@ foreach(shader h3attention h3attention_sg)
 endforeach()
 
 configure_file(shader/h3ffn_shaders.h.in h3ffn_shaders.h @ONLY)
+configure_file(shader/h3adaln_shader.h.in h3adaln_shader.h @ONLY)
 configure_file(shader/h3attention_layout_shader.h.in h3attention_layout_shader.h @ONLY)
 configure_file(shader/h3attention_shaders.h.in h3attention_shaders.h @ONLY)
 target_include_directories(h3-ncnn-vulkan PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")

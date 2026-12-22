@@ -44,11 +44,14 @@ struct AttentionKernels
 
     AttentionPipelines direct;
     AttentionPipelines unpacked;
+    AttentionPipelines optimized;
     AttentionPipelines scaled_fp16;
     AttentionPipelines range_fallback;
     std::unique_ptr<ncnn::Pipeline> convert_fp16;
     std::unique_ptr<ncnn::Pipeline> permute;
-    std::unique_ptr<ncnn::Pipeline> concat;
+    std::unique_ptr<ncnn::Pipeline> copy_rows;
+    std::unique_ptr<ncnn::Pipeline> rope;
+    std::unique_ptr<ncnn::Pipeline> merge;
     bool prefer_native = false;
     bool use_scaled_fp16 = true;
     int unpack_heads = 0;
@@ -63,7 +66,7 @@ struct AttentionKernels
     {
         return pipeline(true, unpack) && (!scaled || !convert_fp16 || (scaled_fp16.segmented && range_fallback.segmented));
     }
-    bool pack_keys_values() const { return permute && concat; }
+    bool pack_keys_values() const { return permute && copy_rows && rope && merge; }
 };
 
 struct AttentionPlane

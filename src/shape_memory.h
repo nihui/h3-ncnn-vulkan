@@ -70,8 +70,11 @@ struct AllocationLayout
     bool gpu = false;
     bool bf16 = false;
     bool discrete = true;
+    bool mapped_stream_weights = false;
     bool subgroup_reductions = false;
-    AttentionDispatchLimits direct_attention, compact_attention;
+    uint32_t norm_reduction_size = 0;
+    uint32_t min_subgroup_size = 0;
+    AttentionDispatchLimits direct_attention, compact_attention, optimized_attention;
     uint32_t flash_output_limit = 0;
     uint32_t cpu_threads = 1;
     uint32_t cpu_vector_width = 1;
@@ -91,7 +94,7 @@ struct AllocationLayout
     bool winograd43 = true;
     std::function<GemmTile(uint64_t, uint64_t, uint64_t)> gemm_tile;
     bool gemm_scaled_fp16 = false;
-    std::function<FfnWeightLayout(int, int, int, bool, bool)> ffn_weight_layout;
+    std::shared_ptr<FfnKernels> ffn;
     // Queries VkMemoryRequirements without allocating/binding device memory.
     std::function<uint64_t(std::string&, uint64_t, BufferKind)> memory_requirement;
     uint64_t buffer_memory_bytes(std::string& error, uint64_t size, BufferKind kind) const;
@@ -134,6 +137,7 @@ struct GraphMemoryRequest
     // FP32 inputs are uploaded in this order before extraction.
     std::map<std::string, MemoryShape> inputs;
     std::vector<std::string> raw_inputs;
+    uint64_t host_workspace = 0;
     uint64_t kv_full_rows = 0;
     uint64_t kv_prefix_rows = 0;
     uint64_t kv_active_video = 0;
@@ -165,6 +169,7 @@ struct GraphMemoryUsage
     int executions = 1;
     std::map<std::string, MemoryShape> output_shapes;
     std::vector<std::string> execution_order;
+    std::set<size_t> weight_resets;
     struct Command
     {
         size_t end;

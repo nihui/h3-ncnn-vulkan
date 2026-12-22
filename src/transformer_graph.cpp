@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "transformer_graph.h"
+#include "attention_layout.h"
 #include "transformer_tiles.h"
 #include "h3_config.h"
 
 #include <algorithm>
+#include <set>
 #include <sstream>
 
 namespace h3
@@ -86,9 +88,7 @@ bool tiled_attention(const MemoryNode& node)
         && !parameter_enabled(node, 7) && !parameter_enabled(node, 18) && !node.parameters.count(19);
 }
 
-// Keep RoPE and normalization in their original layouts. Only change a
-// single-use producer immediately before an attention K or V input.
-void pack_attention_inputs(MemoryGraph& graph)
+void fuse_attention_layout(MemoryGraph& graph)
 {
     std::map<std::string, size_t> uses;
     for (const auto& node : graph.nodes)
@@ -100,6 +100,11 @@ void pack_attention_inputs(MemoryGraph& graph)
         return it == graph.producers.end() ? nullptr : &graph.nodes[it->second];
     };
     const std::map<int, std::string> axis = { { 0, "2" } };
+    const std::map<int, std::string> split_heads = {
+        { 6, std::to_string(kDiTHeadWidth) + "," + std::to_string(kDiTHeads) + ",0h" }
+    };
+    const std::map<int, std::string> merge_heads = { { 6, std::to_string(kDiTHeadWidth * kDiTHeads) + ",0c" } };
+    const std::map<int, std::string> rotary_slice = { { -23300, "2," + std::to_string(kDiTRotaryWidth) + ",-233" }, { 1, "2" } };
     const auto permutes_heads = [&](const MemoryNode* p)
     {
         if (!p || p->type != "Permute" || p->inputs.size() != 1 || p->outputs.size() != 1 || p->parameters != axis)
@@ -108,7 +113,7 @@ void pack_attention_inputs(MemoryGraph& graph)
         if (p && p->type == "RMSNorm" && p->inputs.size() == 1 && !p->parameters.count(31))
             p = producer(p->inputs[0]);
         return p && p->type == "Reshape" && p->inputs.size() == 1 && p->outputs.size() == 1
-            && p->parameters == std::map<int, std::string> { { 6, "128,56,0h" } };
+            && p->parameters == split_heads;
     };
     const auto joins_heads = [&](const MemoryNode* p)
     {
@@ -119,25 +124,72 @@ void pack_attention_inputs(MemoryGraph& graph)
         return rope && rope->type == "RotaryEmbed" && rope->inputs.size() == 3 && rope->outputs.size() == 1
             && !rope->parameters.count(31) && slice && slice->type == "Slice" && slice->inputs.size() == 1
             && slice->outputs == std::vector<std::string> { rope->inputs[0], p->inputs[1] }
-            && slice->parameters == std::map<int, std::string> { { -23300, "2,96,-233" }, { 1, "2" } }
+            && slice->parameters == rotary_slice
             && permutes_heads(producer(slice->inputs[0]));
     };
     for (const auto& node : graph.nodes)
     {
         if (!tiled_attention(node) && !(node.type == "H3AttentionTiles" && node.inputs.size() == 3))
             continue;
-        const auto* q = producer(node.inputs[0]);
+        auto* q = producer(node.inputs[0]);
         auto* k = producer(node.inputs[1]);
         auto* v = producer(node.inputs[2]);
         if ((!permutes_heads(q) && !joins_heads(q)) || (!permutes_heads(k) && !joins_heads(k))
             || !permutes_heads(v) || uses[node.inputs[1]] != 1 || uses[node.inputs[2]] != 1)
             continue;
-        for (auto* source : { k, v })
+        for (auto* source : { q, k, v })
         {
-            source->parameters[1] = source->type == "Permute" ? "1" : "0";
+            if (uses[source->outputs[0]] != 1)
+                continue;
+            auto* permute = source;
+            if (source->type == "Concat")
+            {
+                auto* rope = producer(source->inputs[0]);
+                auto* slice = producer(source->inputs[1]);
+                permute = producer(slice->inputs[0]);
+                if (parameter_enabled(*rope, 0) || uses[rope->outputs[0]] != 1 || uses[slice->outputs[0]] != 1
+                    || uses[slice->outputs[1]] != 1 || uses[permute->outputs[0]] != 1)
+                    continue;
+                source->inputs = { permute->inputs[0], rope->inputs[1], rope->inputs[2] };
+                source->parameters[1] = std::to_string(RotateHeads);
+                permute->type.clear();
+                slice->type.clear();
+                rope->type.clear();
+            }
+            else
+                source->parameters[1] = std::to_string(PermuteHeads);
+            source->parameters.erase(0);
             source->type = "H3AttentionLayout";
+
+            auto* view = producer(permute->inputs[0]);
+            if (view->type == "RMSNorm")
+                view = producer(view->inputs[0]);
+            view->type = "H3AttentionLayout";
+            view->quoted_parameters.clear();
+            view->parameters = { { 1, std::to_string(ViewHeads) } };
         }
     }
+
+    for (auto& node : graph.nodes)
+    {
+        if (node.type != "Reshape" || node.inputs.size() != 1 || node.outputs.size() != 1
+            || node.parameters != merge_heads)
+            continue;
+        auto* p = producer(node.inputs[0]);
+        if (!p || p->type != "Permute" || p->parameters != axis || p->inputs.size() != 1 || p->outputs.size() != 1
+            || uses[node.inputs[0]] != 1)
+            continue;
+        const auto* attention = producer(p->inputs[0]);
+        if (!attention || (!tiled_attention(*attention) && attention->type != "H3AttentionTiles"))
+            continue;
+        node.inputs = p->inputs;
+        node.type = "H3AttentionLayout";
+        node.quoted_parameters.clear();
+        node.parameters = { { 1, std::to_string(MergeHeads) } };
+        p->type.clear();
+    }
+    graph.nodes.erase(std::remove_if(graph.nodes.begin(), graph.nodes.end(),
+        [](const MemoryNode& node) { return node.type.empty(); }), graph.nodes.end());
 }
 
 void segment_reference_kv(std::vector<MemoryNode>& nodes)
@@ -304,7 +356,97 @@ size_t tiled_region_length(const std::vector<MemoryNode>& nodes, size_t i)
     return 5;
 }
 
-bool ffn_projection(const MemoryNode& node, int n, int k)
+// Replace the six expanded modulation vectors with four direct table reads.
+// The two normalization layers keep their affine weights in model order.
+void fuse_adaln(std::vector<MemoryNode>& nodes)
+{
+    // only adaln_selector and its Split outputs are one-hot lookups
+    std::set<std::string> selectors { "adaln_selector" };
+    std::map<std::string, std::vector<size_t>> uses;
+    for (size_t i = 0; i < nodes.size(); i++)
+    {
+        const auto& node = nodes[i];
+        if (node.type == "Split" && node.inputs.size() == 1 && selectors.count(node.inputs[0]))
+            selectors.insert(node.outputs.begin(), node.outputs.end());
+        for (const auto& input : node.inputs)
+            uses[input].push_back(i);
+    }
+
+    std::string sizes = "6";
+    for (int j = 0; j < 6; j++)
+        sizes += "," + std::to_string(kDiTWidth);
+    const std::map<int, std::string> slice = { { -23300, sizes }, { 1, "1" } };
+    const auto binary = [](const MemoryNode& node, int op)
+    {
+        return node.type == "BinaryOp" && node.inputs.size() == 2 && node.outputs.size() == 1
+            && node.parameters == std::map<int, std::string> { { 0, std::to_string(op) } };
+    };
+    std::vector<MemoryNode> result;
+    for (size_t i = 0; i < nodes.size(); i++)
+    {
+        auto& expand = nodes[i];
+        if (expand.type.empty())
+            continue;
+        if (tiled_region_length(nodes, i) != 2 || !selectors.count(expand.inputs[0]) || uses[expand.outputs[0]].size() != 1
+            || expand.parameters != std::map<int, std::string> { { 2, "0" }, { 3, "0" } }
+            || nodes[i + 1].parameters != slice)
+        {
+            result.push_back(std::move(expand));
+            continue;
+        }
+
+        const auto& params = nodes[i + 1].outputs;
+        std::vector<size_t> pairs;
+        for (int part = 0; part < 4; part++)
+        {
+            const bool gate = part & 1;
+            const int base = part / 2 * 3;
+            const auto& param = params[base + (gate ? 2 : 1)];
+            if (uses[param].size() != 1)
+                break;
+            const size_t index = uses[param][0];
+            if (index <= i + 1 || index + 1 >= nodes.size() || (!pairs.empty() && index <= pairs.back() + 1))
+                break;
+            const auto& mul = nodes[index];
+            const auto& add = nodes[index + 1];
+            if (!binary(mul, 2) || !binary(add, 0) || mul.inputs[gate ? 0 : 1] != param
+                || uses[mul.outputs[0]].size() != 1 || add.inputs[gate ? 1 : 0] != mul.outputs[0]
+                || (!gate && (add.inputs[1] != params[base] || uses[params[base]].size() != 1)))
+                break;
+            pairs.push_back(index);
+        }
+        if (pairs.size() != 4)
+        {
+            result.push_back(std::move(expand));
+            continue;
+        }
+
+        std::vector<MemoryNode> splits;
+        for (size_t j = 0; j < expand.inputs.size(); j++)
+            splits.push_back({ "Split", expand.name + "_split_" + std::to_string(j), { expand.inputs[j] }, {}, {}, {} });
+        for (int part = 0; part < 4; part++)
+        {
+            auto& mul = nodes[pairs[part]];
+            auto& add = nodes[pairs[part] + 1];
+            std::vector<std::string> inputs = { mul.inputs[part & 1] };
+            if (part & 1)
+                inputs.push_back(add.inputs[0]);
+            for (auto& split : splits)
+            {
+                split.outputs.push_back(split.name + "_" + std::to_string(part));
+                inputs.push_back(split.outputs.back());
+            }
+            mul = { "H3AdaLN", mul.name, std::move(inputs), add.outputs, { { 0, std::to_string(part) } }, {} };
+            add.type.clear();
+        }
+        for (auto& split : splits)
+            result.push_back(std::move(split));
+        i++;
+    }
+    nodes.swap(result);
+}
+
+bool linear_projection(const MemoryNode& node, int n, int k)
 {
     // Match the constant transposed B and the bias-free, auto-packed BF16 output.
     if (!node.quoted_parameters.empty())
@@ -338,17 +480,17 @@ bool ffn_projection(const MemoryNode& node, int n, int k)
 bool fusable_ffn(const std::vector<MemoryNode>& nodes, size_t i)
 {
     const auto& slice = nodes[i + 1];
-    return ffn_projection(nodes[i], 2 * kDiTFfnWidth, kDiTWidth)
+    return linear_projection(nodes[i], 2 * kDiTFfnWidth, kDiTWidth)
         && slice.quoted_parameters.empty() && nodes[i + 3].quoted_parameters.empty()
         && slice.parameters == std::map<int, std::string> { { -23300, "2,-233,-233" }, { 1, "1" } }
         && nodes[i + 2].parameters.empty()
         && nodes[i + 3].parameters == std::map<int, std::string> { { 0, "2" } }
-        && ffn_projection(nodes[i + 4], kDiTWidth, kDiTFfnWidth);
+        && linear_projection(nodes[i + 4], kDiTWidth, kDiTFfnWidth);
 }
 }
 
 void prepare_transformer_graph(std::string& error, MemoryGraph& graph, bool rough, int ffn_rows, int keep_weights,
-    bool segmented, bool pack_kv, bool scaled_fp16)
+    bool segmented, bool pack_kv, bool adaln)
 {
     if (rough)
     {
@@ -358,10 +500,12 @@ void prepare_transformer_graph(std::string& error, MemoryGraph& graph, bool roug
     }
 
     if (pack_kv)
-        pack_attention_inputs(graph);
+        fuse_attention_layout(graph);
 
     std::vector<MemoryNode> source;
     source.swap(graph.nodes);
+    if (adaln)
+        fuse_adaln(source);
     graph.producers.clear();
     std::map<std::string, size_t> consumers;
     for (const auto& node : source)
@@ -386,8 +530,6 @@ void prepare_transformer_graph(std::string& error, MemoryGraph& graph, bool roug
             MemoryNode ffn { "H3FFN", node.name, node.inputs, down.outputs,
                 { { 0, std::to_string(kDiTWidth) }, { 1, std::to_string(kDiTFfnWidth) },
                     { 2, std::to_string(ffn_rows) }, { 7, std::to_string(keep_weights) } }, {} };
-            if (!scaled_fp16)
-                ffn.parameters[8] = "0";
             append_node(graph, std::move(ffn));
             i += n;
             continue;
@@ -413,6 +555,44 @@ void prepare_transformer_graph(std::string& error, MemoryGraph& graph, bool roug
         for (size_t j = 0; j < n; j++)
             append_node(graph, std::move(source[i++]));
         append_node(graph, std::move(tile));
+    }
+}
+
+void prepare_linear_projections(MemoryGraph& graph, int rows)
+{
+    constexpr int width = kDiTHeads * kDiTHeadWidth;
+    std::vector<MemoryNode> source;
+    source.swap(graph.nodes);
+    graph.producers.clear();
+    graph.nodes.reserve(source.size());
+    std::map<std::string, int> uses;
+    for (const auto& node : source)
+        for (const auto& input : node.inputs)
+            uses[input]++;
+    for (auto& node : source)
+    {
+        if (node.type == "Gemm" && node.inputs.size() == 1 && node.outputs.size() == 1
+            && (linear_projection(node, width, kDiTWidth) || linear_projection(node, kDiTWidth, width)))
+        {
+            // pack directly from the attention planes unless a LoRA branch also needs the merged rows
+            node.parameters.erase(1);
+            if (!graph.nodes.empty() && uses[node.inputs[0]] == 1)
+            {
+                const auto& prev = graph.nodes.back();
+                const auto mode = prev.parameters.find(1);
+                if (prev.type == "H3AttentionLayout" && mode != prev.parameters.end() && mode->second == std::to_string(MergeHeads)
+                    && prev.outputs == node.inputs)
+                {
+                    graph.producers.erase(prev.outputs[0]);
+                    node.inputs = prev.inputs;
+                    node.parameters[1] = "1";
+                    graph.nodes.pop_back();
+                }
+            }
+            node.type = "H3Linear";
+            node.parameters[0] = std::to_string(rows);
+        }
+        append_node(graph, std::move(node));
     }
 }
 

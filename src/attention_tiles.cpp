@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "attention_tiles.h"
 #include "attention_layout.h"
+#include "cooperative_matrix.h"
 #include "h3attention_shaders.h"
 #include "memory_budget.h"
 #include "reference_kv.h"
@@ -47,9 +48,14 @@ enum KeyPrefetch
 
 constexpr float attention_operand_scale = 32.f;
 
-struct CooperativeAttentionTile
+struct CooperativeAttentionTile : CooperativeMatrixShape
 {
-    uint32_t m, n, k, subgroup;
+    bool compatible() const
+    {
+        // row corrections use aligned fp32 loads, Q/K/V use eight 16-bit elements
+        return m % 4 == 0 && n % 8 == 0 && k % 8 == 0 && subgroup >= 8;
+    }
+
     int sg_m = 1;
     int wg_m = 1;
     int p_n = 1;
@@ -77,111 +83,6 @@ uint64_t attention_shared_memory(const CooperativeAttentionTile& tile)
     const uint64_t stats = tile.reductions ? 0 : 8 * rows;
     const uint64_t output = 4 * rows * tile.n;
     return query + kv + prefetch + scores + stats + output;
-}
-
-bool can_set_subgroup_size(const ncnn::GpuInfo& info)
-{
-    return info.support_subgroup_size_control()
-        && (info.querySubgroupSizeControlProperties().requiredSubgroupSizeStages & VK_SHADER_STAGE_COMPUTE_BIT);
-}
-
-bool supports_subgroup_size(const ncnn::GpuInfo& info, uint32_t size)
-{
-    return size >= info.min_subgroup_size() && size <= info.max_subgroup_size()
-        && (info.min_subgroup_size() == info.max_subgroup_size() || can_set_subgroup_size(info));
-}
-
-std::vector<CooperativeAttentionTile> cooperative_attention_tiles(const ncnn::GpuInfo& info, VkComponentTypeKHR type)
-{
-    std::vector<CooperativeAttentionTile> tiles;
-    const auto append = [&](uint32_t m, uint32_t n, uint32_t k, uint32_t subgroup)
-    {
-        // row corrections use aligned fp32 loads, Q/K/V use eight 16-bit elements
-        if (!m || !n || !k || m % 4 || n % 8 || k % 8 || subgroup < 8 || (subgroup & (subgroup - 1))
-            || !supports_subgroup_size(info, subgroup))
-            return;
-        for (const auto& tile : tiles)
-            if (tile.m == m && tile.n == n && tile.k == k && tile.subgroup == subgroup)
-                return;
-        tiles.push_back({ m, n, k, subgroup });
-    };
-    const auto append_flexible = [&](const auto& property, uint32_t subgroup)
-    {
-        const auto m = std::lcm(property.MGranularity, 4u);
-        const auto n = std::lcm(property.NGranularity, 8u);
-        const auto k = std::lcm(property.KGranularity, 8u);
-        if (std::max({ m, n, k }) <= info.queryCooperativeMatrix2PropertiesNV().cooperativeMatrixFlexibleDimensionsMaxDimension)
-            append(m, n, k, subgroup);
-    };
-    const auto matches = [&](const auto& property)
-    {
-        return property.AType == type && property.BType == type
-            && property.CType == VK_COMPONENT_TYPE_FLOAT32_KHR && property.ResultType == VK_COMPONENT_TYPE_FLOAT32_KHR;
-    };
-
-    if (info.support_VK_KHR_cooperative_matrix() && info.queryCooperativeMatrixFeatures().cooperativeMatrix)
-    {
-        const bool flexible = info.support_VK_NV_cooperative_matrix2()
-            && info.queryCooperativeMatrix2FeaturesNV().cooperativeMatrixFlexibleDimensions;
-        const auto& maintenance = info.queryCooperativeMatrixMaintenance1Features();
-        if (maintenance.cooperativeMatrixProperties2 && ncnn::vkGetPhysicalDeviceCooperativeMatrixProperties2EXT)
-        {
-            const auto query = [&](uint32_t subgroup)
-            {
-                if (!supports_subgroup_size(info, subgroup))
-                    return;
-                VkPhysicalDeviceCooperativeMatrixInfo2EXT args {};
-                args.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_INFO_2_EXT;
-                args.scope = VK_SCOPE_SUBGROUP_KHR;
-                // SPIR-V 1.6 uses varying subgroup size unless the pipeline forces it
-                args.subgroupSize = can_set_subgroup_size(info) ? subgroup : 0;
-                uint32_t count = 0;
-                if (ncnn::vkGetPhysicalDeviceCooperativeMatrixProperties2EXT(info.physicalDevice(), &args, &count, nullptr) != VK_SUCCESS || !count)
-                    return;
-                std::vector<VkCooperativeMatrixProperties2EXT> props(count);
-                for (auto& property : props)
-                    property.sType = VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_2_EXT;
-                if (ncnn::vkGetPhysicalDeviceCooperativeMatrixProperties2EXT(info.physicalDevice(), &args, &count, props.data()) != VK_SUCCESS)
-                    return;
-                for (uint32_t i = 0; i < count; i++)
-                {
-                    const auto& property = props[i];
-                    if (!matches(property))
-                        continue;
-                    if (flexible)
-                        append_flexible(property, subgroup);
-                    else
-                        append(property.MGranularity, property.NGranularity, property.KGranularity, subgroup);
-                }
-            };
-            query(info.subgroup_size());
-            for (uint32_t size = info.min_subgroup_size(); size && size <= info.max_subgroup_size(); size *= 2)
-            {
-                if (size != info.subgroup_size())
-                    query(size);
-                if (size == info.max_subgroup_size())
-                    break;
-            }
-        }
-        for (const auto& property : info.queryCooperativeMatrixSubProperties())
-            if (matches(property) && property.scope == VK_SCOPE_SUBGROUP_KHR && !property.saturatingAccumulation)
-                append(property.MSize, property.NSize, property.KSize, info.subgroup_size());
-        if (flexible)
-        {
-            for (const auto& property : info.queryCooperativeMatrixFlexibleDimensionsSubPropertiesNV())
-                if (matches(property) && property.scope == VK_SCOPE_SUBGROUP_KHR && !property.saturatingAccumulation)
-                    append_flexible(property, info.subgroup_size());
-        }
-    }
-    else if (type == VK_COMPONENT_TYPE_FLOAT16_KHR)
-    {
-        for (const auto& property : info.queryCooperativeMatrixSubPropertiesNV())
-            if (property.AType == VK_COMPONENT_TYPE_FLOAT16_NV && property.BType == VK_COMPONENT_TYPE_FLOAT16_NV
-                && property.CType == VK_COMPONENT_TYPE_FLOAT32_NV && property.DType == VK_COMPONENT_TYPE_FLOAT32_NV
-                && property.scope == VK_SCOPE_SUBGROUP_NV)
-                append(property.MSize, property.NSize, property.KSize, info.subgroup_size());
-    }
-    return tiles;
 }
 }
 
@@ -220,7 +121,7 @@ void create_attention_kernels(AttentionKernels& kernels, const ncnn::VulkanDevic
 
         AttentionPipelines result;
         bool retry_segmented = false;
-        for (int segmented = 0; segmented <= int(kernels.cache != nullptr); segmented++)
+        for (int segmented = 0; segmented <= int(kernels.cache != nullptr && shaders[1]); segmented++)
         {
             const uint32_t buffers = (segmented ? 8 : 4) + (precision != AttentionPrecision::BF16);
             const uint32_t words = segmented ? 24 : 13;
@@ -259,7 +160,7 @@ void create_attention_kernels(AttentionKernels& kernels, const ncnn::VulkanDevic
     };
     const auto create_layout = [&]()
     {
-        if (!kernels.permute && !kernels.concat)
+        if (!kernels.permute && !kernels.copy_rows)
             create_attention_layout(kernels, device, opt);
     };
 
@@ -337,10 +238,13 @@ void create_attention_kernels(AttentionKernels& kernels, const ncnn::VulkanDevic
         return maintenance1 && tile.reductions && tile.convert_p && tile.p_n > 1
             && uint64_t(tile.m) * tile.n <= 8ull * tile.subgroup && output_tiles % 2 == 0;
     };
-    const auto create_bf16 = [&](AttentionPipelines& pipelines, const std::vector<CooperativeAttentionTile>& tiles, bool pack1)
+    const auto create_bf16 = [&](AttentionPipelines& pipelines, const std::vector<CooperativeMatrixShape>& tiles, bool pack1)
     {
-        for (auto tile : tiles)
+        for (const auto& shape : tiles)
         {
+            CooperativeAttentionTile tile { shape };
+            if (!tile.compatible())
+                continue;
             tile.pack1 = pack1;
             tile.convert_p = tile.n == tile.k && conversions;
             tile.reductions = matrix_reductions;
@@ -371,10 +275,13 @@ void create_attention_kernels(AttentionKernels& kernels, const ncnn::VulkanDevic
         }
         return pipelines.contiguous != nullptr;
     };
-    const auto create_scaled_fp16 = [&](const std::vector<CooperativeAttentionTile>& tiles)
+    const auto create_scaled_fp16 = [&](const std::vector<CooperativeMatrixShape>& tiles)
     {
-        for (auto tile : tiles)
+        for (const auto& shape : tiles)
         {
+            CooperativeAttentionTile tile { shape };
+            if (!tile.compatible())
+                continue;
             tile.convert_p = tile.n == tile.k && (!khr || conversions);
             tile.reductions = matrix_reductions;
             tile.sg_m = khr ? 2 : 1;
@@ -400,8 +307,56 @@ void create_attention_kernels(AttentionKernels& kernels, const ncnn::VulkanDevic
     if (cooperative && khr && opt.use_bf16_storage && info.queryShaderBfloat16Features().shaderBFloat16CooperativeMatrix
         && info.vendor_id() != 0x5143)
     {
-        const auto tiles = cooperative_attention_tiles(info, VK_COMPONENT_TYPE_BFLOAT16_KHR);
+        const auto tiles = cooperative_matrix_shapes(info, VK_COMPONENT_TYPE_BFLOAT16_KHR);
         create_bf16(kernels.unpacked, tiles, true);
+        if (kernels.unpacked.contiguous && info.support_VK_NV_cooperative_matrix2()
+            && info.max_compute_workgroup_subgroups() >= 4 && supports_subgroup_size(info, 32))
+        {
+            const auto& f = info.queryCooperativeMatrix2FeaturesNV();
+            const auto& props = info.queryCooperativeMatrix2PropertiesNV();
+            if (f.cooperativeMatrixWorkgroupScope && f.cooperativeMatrixFlexibleDimensions && f.cooperativeMatrixTensorAddressing
+                && f.cooperativeMatrixReductions && f.cooperativeMatrixPerElementOperations && f.cooperativeMatrixConversions
+                && props.cooperativeMatrixWorkgroupScopeMaxWorkgroupSize >= 128 && props.cooperativeMatrixFlexibleDimensionsMaxDimension >= 128)
+            {
+                for (const auto& p : info.queryCooperativeMatrixFlexibleDimensionsSubPropertiesNV())
+                {
+                    if (p.scope != VK_SCOPE_WORKGROUP_KHR || p.workgroupInvocations != 128 || p.saturatingAccumulation
+                        || p.AType != VK_COMPONENT_TYPE_BFLOAT16_KHR || p.BType != VK_COMPONENT_TYPE_BFLOAT16_KHR
+                        || p.CType != VK_COMPONENT_TYPE_FLOAT32_KHR || p.ResultType != VK_COMPONENT_TYPE_FLOAT32_KHR
+                        || !p.MGranularity || !p.NGranularity || !p.KGranularity
+                        || 64 % p.MGranularity || 32 % p.NGranularity || 32 % p.KGranularity)
+                        continue;
+                    compile(kernels.optimized, attention_cm2_shaders, 128, 32, 64, { 64, 32, 128 });
+                    break;
+                }
+            }
+        }
+        if (kernels.unpacked.contiguous && !kernels.optimized.contiguous && maintenance1 && matrix_reductions && conversions)
+        {
+            for (const auto& tile : tiles)
+            {
+                // transposed PV converts the M x N score fragment directly to K x N
+                if (tile.m != tile.k || tile.m % 8 || tile.n % 8 || tile.subgroup < 8
+                    || 64 % tile.m || kDiTHeadWidth % tile.n)
+                    continue;
+                const int m = tile.m, n = tile.n, sg = tile.subgroup;
+                const int panels = 64 / m;
+                const int stride = kDiTHeadWidth / 8 + 1;
+                for (int groups = 4; groups; groups /= 2)
+                {
+                    const int rows = groups * n;
+                    const int shared = 64 * stride * 16 + rows * m * 4;
+                    if (unsigned(groups) > info.max_compute_workgroup_subgroups() || rows * m / 8 > 64 * stride
+                        || unsigned(shared) > limits.maxComputeSharedMemorySize)
+                        continue;
+                    if (compile(kernels.optimized, attention_transposed_shaders, groups * sg, sg, rows,
+                        { m, n, panels, groups, sg, kDiTHeadWidth }))
+                        break;
+                }
+                if (kernels.optimized.contiguous)
+                    break;
+            }
+        }
         if (create_bf16(kernels.direct, tiles, false))
         {
             create_layout();
@@ -414,7 +369,7 @@ void create_attention_kernels(AttentionKernels& kernels, const ncnn::VulkanDevic
         && limits.maxComputeWorkGroupSize[0] >= 64 && limits.maxComputeWorkGroupInvocations >= 64
         && limits.maxComputeWorkGroupCount[0] && limits.maxComputeWorkGroupCount[1])
     {
-        const auto tiles = cooperative_attention_tiles(info, VK_COMPONENT_TYPE_FLOAT16_KHR);
+        const auto tiles = cooperative_matrix_shapes(info, VK_COMPONENT_TYPE_FLOAT16_KHR);
         std::vector<uint32_t> spirv;
         if (!tiles.empty() && !ncnn::compile_spirv_module(attention_convert_fp16_shader, opt, spirv))
         {
@@ -863,6 +818,12 @@ int direct_attention(const AttentionKernels& kernels, const ncnn::VulkanDevice* 
     if (!pipeline)
         return -1;
     auto dispatch_limits = attention_dispatch_limits(kernels, device, kernels.unpack_heads);
+    if (!segmented && kernels.unpack_heads && kernels.optimized.contiguous && keys >= 64 && scale > 0.f)
+    {
+        pipeline = kernels.optimized.contiguous.get();
+        dispatch_limits.tile = kernels.optimized.tile;
+        dispatch_limits.threads = kernels.optimized.threads;
+    }
     std::vector<int> head_counts;
     const auto* scaled = kernels.scaled_fp16.pipeline(segmented);
     const auto* fallback = kernels.range_fallback.pipeline(segmented);

@@ -1,0 +1,58 @@
+// SPDX-License-Identifier: Apache-2.0
+
+#version 450
+
+layout(binding = 0) readonly buffer input_blob { sfpvec4 x[]; };
+layout(binding = 1) readonly buffer cosine_blob { sfpvec4 cosine[]; };
+layout(binding = 2) readonly buffer sine_blob { sfpvec4 sine[]; };
+layout(binding = 3) writeonly buffer output_blob { sfpvec4 y[]; };
+
+layout(push_constant) uniform parameter
+{
+    int rows;
+    int pack;
+    int first;
+} p;
+
+void main()
+{
+    int col = int(gl_GlobalInvocationID.x);
+    int group = int(gl_GlobalInvocationID.y) + p.first;
+    int head = int(gl_GlobalInvocationID.z);
+    if (group >= p.rows / p.pack)
+        return;
+
+    // rotate two groups of four features or copy eight tail features
+    int d = col < 12 ? col : 24 + (col - 12) * 2;
+    int delta = col < 12 ? 12 : 1;
+    int src = (group * 56 + head) * 32 + d;
+    afpvec4 a[4];
+    afpvec4 b[4];
+    for (int i = 0; i < p.pack; i++)
+    {
+        a[i] = buffer_ld4(x, src * p.pack + i);
+        b[i] = buffer_ld4(x, (src + delta) * p.pack + i);
+    }
+    for (int i = 0; i < p.pack; i++)
+    {
+        int row = group * p.pack + i;
+        int dst = (head * p.rows + row) * 32 + d;
+        afpvec4 u = a[0];
+        afpvec4 v = b[0];
+        if (p.pack == 4)
+        {
+            u = afpvec4(a[0][i], a[1][i], a[2][i], a[3][i]);
+            v = afpvec4(b[0][i], b[1][i], b[2][i], b[3][i]);
+        }
+        if (col < 12)
+        {
+            int pos = row * 24 + d;
+            afpvec4 lo = u * buffer_ld4(cosine, pos) - v * buffer_ld4(sine, pos);
+            afpvec4 hi = u * buffer_ld4(sine, pos + 12) + v * buffer_ld4(cosine, pos + 12);
+            u = lo;
+            v = hi;
+        }
+        buffer_st4(y, dst, u);
+        buffer_st4(y, dst + delta, v);
+    }
+}

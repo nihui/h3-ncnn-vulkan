@@ -44,7 +44,7 @@ layout(push_constant) uniform parameter
     int GK;
     int GN;
     int GM;
-    int first_in;
+    int head_width;
     int first_out;
     int A_elempack;
     int out_elempack;
@@ -96,6 +96,14 @@ afp h3ffn_lora(afp base, int row, int col)
 }
 #endif
 
+uint input_index(uint row, uint j)
+{
+    if (p.head_width == 0)
+        return row * (uint(p.GK) / 4) + j;
+    const uint stride = uint(p.head_width) / 4;
+    return (j / stride * uint(p.GM) + row) * stride + j % stride;
+}
+
 void main()
 {
     // visit four M tiles for each N tile before moving to the next weight panel
@@ -139,14 +147,13 @@ void main()
             if (p.A_elempack == 1)
             {
                 const uint row = mi + siq / (BLOCK_K / 4);
-                const uint A_offset = (uint(p.first_in) + row) * (uint(p.GK) / 4);
                 const uint j = siq % (BLOCK_K / 4);
-                prefetch_tmp_a[q] = row < uint(p.GM) ? A_blob_data[A_offset + j] : uvec2(0u);
+                prefetch_tmp_a[q] = row < uint(p.GM) ? A_blob_data[input_index(row, j)] : uvec2(0u);
             }
             else
             {
                 const uint row = mi + siq / BLOCK_K * 4;
-                const uint A_offset = ((uint(p.first_in) + row) / 4) * uint(p.GK);
+                const uint A_offset = (row / 4) * uint(p.GK);
                 const uint j = siq % BLOCK_K;
                 prefetch_tmp_a[q] = row < uint(p.GM) ? A_blob_data[A_offset + j] : uvec2(0u);
             }
@@ -219,14 +226,13 @@ void main()
                     if (p.A_elempack == 1)
                     {
                         const uint row = mi + siq / (BLOCK_K / 4);
-                        const uint A_offset = (uint(p.first_in) + row) * (uint(p.GK) / 4);
                         const uint j = (kk + BLOCK_K) / 4 + siq % (BLOCK_K / 4);
-                        prefetch_tmp_a[q] = row < uint(p.GM) ? A_blob_data[A_offset + j] : uvec2(0u);
+                        prefetch_tmp_a[q] = row < uint(p.GM) ? A_blob_data[input_index(row, j)] : uvec2(0u);
                     }
                     else
                     {
                         const uint row = mi + siq / BLOCK_K * 4;
-                        const uint A_offset = ((uint(p.first_in) + row) / 4) * uint(p.GK);
+                        const uint A_offset = (row / 4) * uint(p.GK);
                         const uint j = kk + BLOCK_K + siq % BLOCK_K;
                         prefetch_tmp_a[q] = row < uint(p.GM) ? A_blob_data[A_offset + j] : uvec2(0u);
                     }

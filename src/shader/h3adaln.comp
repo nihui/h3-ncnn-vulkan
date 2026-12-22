@@ -1,0 +1,95 @@
+// SPDX-License-Identifier: Apache-2.0
+
+#version 450
+
+#if ncnn_subgroup_basic && ncnn_subgroup_arithmetic
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#endif
+
+layout(binding = 0) readonly buffer input_blob { sfpvec4 x[]; };
+layout(binding = 1) readonly buffer residual_blob { sfpvec4 residual[]; };
+layout(binding = 2) readonly buffer selector_blob { sfp selector[]; };
+layout(binding = 3) readonly buffer table_blob { sfp table[]; };
+layout(binding = 4) readonly buffer bias_blob { sfp bias[]; };
+layout(binding = 5) writeonly buffer output_blob { sfpvec4 y[]; };
+
+layout(push_constant) uniform parameter
+{
+    int width;
+    int count;
+    int pack;
+    int table_pack;
+    int part;
+    int first;
+} p;
+
+#if !(ncnn_subgroup_basic && ncnn_subgroup_arithmetic)
+shared int selected[4];
+#endif
+
+afp parameter_at(int row, int col)
+{
+    afp v = buffer_ld1(bias, col);
+    if (row >= 0)
+    {
+        int index = (row / p.table_pack * 6 * p.width + col) * p.table_pack + row % p.table_pack;
+        v += buffer_ld1(table, index);
+    }
+    return v;
+}
+
+void main()
+{
+    int i = int(gl_GlobalInvocationID.x);
+    int row = int(gl_GlobalInvocationID.y) + p.first;
+    int stride = p.width * p.pack / 4;
+    // a zero selector denotes a padded query row
+#if ncnn_subgroup_basic && ncnn_subgroup_arithmetic
+    ivec4 selected = ivec4(-1);
+    int lane = subgroupExclusiveAdd(1);
+    int lanes = subgroupAdd(1);
+    for (int j = lane; j < p.count * p.pack; j += lanes)
+    {
+        if (buffer_ld1(selector, row * p.count * p.pack + j) != 0.f)
+            selected[j % p.pack] = j / p.pack;
+    }
+    selected = subgroupMax(selected);
+#else
+    int lane = int(gl_LocalInvocationID.x);
+    if (lane < p.pack)
+    {
+        int t = -1;
+        int start = row * p.count * p.pack + lane;
+        for (int j = 0; j < p.count; j++)
+        {
+            if (buffer_ld1(selector, start + j * p.pack) != 0.f)
+                t = j;
+        }
+        selected[lane] = t;
+    }
+    barrier();
+#endif
+
+    if (i >= stride)
+        return;
+
+    bool gate = (p.part & 1) != 0;
+    int base = (p.part / 2 * 3 + (gate ? 2 : 0)) * p.width;
+    int index = row * stride + i;
+    afpvec4 a;
+    afpvec4 b;
+    for (int j = 0; j < 4; j++)
+    {
+        int t = selected[p.pack == 4 ? j : 0];
+        int col = base + (p.pack == 4 ? i : i * 4 + j);
+        a[j] = parameter_at(t, col);
+        if (!gate)
+            b[j] = parameter_at(t, col + p.width);
+    }
+
+    afpvec4 scale = gate ? a : b;
+    afpvec4 shift = gate ? buffer_ld4(residual, index) : a;
+    afpvec4 result = buffer_ld4(x, index) * scale + shift;
+    buffer_st4(y, index, result);
+}

@@ -12,6 +12,7 @@ constexpr int kDiTWidth = 5376;
 constexpr int kDiTFfnWidth = 14336;
 constexpr int kDiTHeads = 56;
 constexpr int kDiTHeadWidth = 128;
+constexpr int kDiTRotaryWidth = 96;
 constexpr int kVideoLatentChannels = 24;
 constexpr int kAudioLatentChannels = 32;
 constexpr int kSpatialScale = 16;

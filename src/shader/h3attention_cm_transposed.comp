@@ -1,0 +1,159 @@
+// SPDX-License-Identifier: Apache-2.0
+#version 450
+
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_EXT_cooperative_matrix_maintenance1 : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_basic : require
+
+layout(constant_id = 0) const uint M = 16;
+layout(constant_id = 1) const uint N = 16;
+layout(constant_id = 2) const uint P = 4;
+layout(constant_id = 3) const uint W = 4;
+layout(constant_id = 4) const uint SG = 64;
+layout(constant_id = 5) const uint D = 128;
+
+const uint Md8 = M / 8;
+const uint Dd8 = D / 8;
+const uint stride = Dd8 + 1;
+const uint vectors = N * Md8;
+
+layout(binding = 0) readonly buffer Q_blob { uvec4 Q[]; };
+layout(binding = 1) readonly buffer K_blob { uvec4 K[]; };
+layout(binding = 2) readonly buffer V_blob { uvec4 V[]; };
+layout(binding = 3) writeonly buffer top_blob { uvec4 Y[]; };
+layout(push_constant) uniform parameter
+{
+    float scale;
+    int src_seqlen;
+    int dst_seqlen;
+    int num_heads;
+    int Q_cstep;
+    int K_cstep;
+    int V_cstep;
+    int out_cstep;
+    uint packs;
+    uint Q_base;
+    uint K_base;
+    uint V_base;
+    uint out_base;
+} p;
+
+#define A coopmat<bfloat16_t, gl_ScopeSubgroup, M, M, gl_MatrixUseA>
+#define B coopmat<bfloat16_t, gl_ScopeSubgroup, M, N, gl_MatrixUseB>
+#define C coopmat<float, gl_ScopeSubgroup, M, N, gl_MatrixUseAccumulator>
+float larger(const in float a, const in float b) { return max(a, b); }
+float plus_value(const in float a, const in float b) { return a + b; }
+float maximum(const in uint row, const in uint col, const in float a, const in float b) { return max(a, b); }
+float exponential(const in uint row, const in uint col, const in float a) { return exp2(a); }
+float mask_tail(const in uint row, const in uint col, const in float a, const in uint valid) { return row + valid >= M ? a : -3.402823e+38f; }
+
+shared uvec4 data[P * M * stride];
+shared float outbuf[W * M * N];
+void main()
+{
+    const uint h = gl_WorkGroupID.z;
+    const uint sg = gl_SubgroupID;
+    const uint si = gl_SubgroupInvocationID;
+    const uint r = (gl_WorkGroupID.x * W + sg) * N;
+    const uint keys = uint(p.dst_seqlen);
+    B q[D / M];
+    C o[D / M];
+    [[unroll]] for (uint d = 0; d < D / M; d++)
+    {
+        [[unroll]] for (uint i = si; i < vectors; i += SG)
+        {
+            const uint y = r + i / Md8;
+            data[sg * vectors + i]
+                = y < p.src_seqlen ? Q[p.Q_base + h * (p.Q_cstep / 8) + y * Dd8 + d * Md8 + i % Md8] : uvec4(0);
+        }
+        subgroupBarrier();
+        coopMatLoad(q[d], data, sg * vectors, Md8, gl_CooperativeMatrixLayoutColumnMajor);
+        subgroupBarrier();
+        o[d] = C(0.f);
+    }
+    C mx = C(-3.402823e+38f);
+    C total = C(0.f);
+    [[dont_unroll]] for (uint pos = 0; pos < keys; pos += M * P)
+    {
+        const uint first = min(pos, keys - P * M);
+        barrier();
+        [[unroll]] for (uint i = gl_LocalInvocationID.x; i < P * M * Dd8; i += SG * W)
+        {
+            uint y = first + i / Dd8;
+            data[i / Dd8 * stride + i % Dd8] = K[p.K_base + h * (p.K_cstep / 8) + y * Dd8 + i % Dd8];
+        }
+        barrier();
+        C s[P];
+        [[unroll]] for (uint j = 0; j < P; j++)
+            s[j] = C(0.f);
+        [[unroll]] for (uint d = 0; d < D / M; d++)
+        {
+            [[unroll]] for (uint j = 0; j < P; j++)
+            {
+                A k;
+                coopMatLoad(k, data, j * M * stride + d * Md8, stride, gl_CooperativeMatrixLayoutRowMajor);
+                s[j] = coopMatMulAdd(k, q[d], s[j]);
+            }
+        }
+        [[unroll]] for (uint j = 0; j < P; j++)
+        {
+            s[j] *= p.scale * 1.4426950408889634f;
+            if (pos > first)
+                coopMatPerElementEXT(s[j], s[j], mask_tail, M + first + j * M - min(pos, first + j * M + M));
+        }
+        C m = s[0];
+        [[unroll]] for (uint j = 1; j < P; j++)
+            coopMatPerElementEXT(m, m, maximum, s[j]);
+        C next;
+        coopMatReduceEXT(next, m, gl_CooperativeMatrixReduceColumnEXT, larger);
+        coopMatPerElementEXT(next, next, maximum, mx);
+        C factor;
+        coopMatPerElementEXT(factor, mx - next, exponential);
+        mx = next;
+        total *= factor;
+        B prob[P];
+        [[unroll]] for (uint j = 0; j < P; j++)
+        {
+            coopMatPerElementEXT(s[j], s[j] - mx, exponential);
+            total += s[j];
+            [[unroll]] for (uint i = 0; i < s[j].length(); i++)
+                s[j][i] = roundBFloat16(s[j][i]);
+            prob[j] = B(s[j]);
+        }
+        [[unroll]] for (uint d = 0; d < D / M; d++)
+            o[d] *= factor;
+        [[unroll]] for (uint j = 0; j < P; j++)
+        {
+            [[unroll]] for (uint d = 0; d < D / M; d++)
+            {
+                A v;
+                coopMatLoad(v, V, p.V_base + h * (p.V_cstep / 8) + (first + j * M) * Dd8 + d * Md8, Dd8,
+                    gl_CooperativeMatrixLayoutColumnMajor);
+                o[d] = coopMatMulAdd(v, prob[j], o[d]);
+            }
+        }
+    }
+    C norm;
+    coopMatReduceEXT(norm, total, gl_CooperativeMatrixReduceColumnEXT, plus_value);
+    [[unroll]] for (uint i = 0; i < norm.length(); i++)
+        norm[i] = 1.f / norm[i];
+    [[unroll]] for (uint d = 0; d < D / M; d++)
+    {
+        coopMatStore(o[d] * norm, outbuf, sg * M * N, M, gl_CooperativeMatrixLayoutColumnMajor);
+        subgroupBarrier();
+        for (uint i = si; i < vectors; i += SG)
+        {
+            uint y = r + i / Md8;
+            if (y >= p.src_seqlen)
+                continue;
+            uint a = sg * M * N + i * 8;
+            uvec4 x;
+            [[unroll]] for (uint j = 0; j < 4; j++)
+                x[j] = packBFloat2x16(vec2(outbuf[a + j * 2], outbuf[a + j * 2 + 1]));
+            Y[p.out_base + h * (p.out_cstep / 8) + y * Dd8 + d * Md8 + i % Md8] = x;
+        }
+        subgroupBarrier();
+    }
+}

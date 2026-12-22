@@ -321,8 +321,6 @@ MemorySnapshot query_memory(std::string& error, const ncnn::VulkanDevice* device
             }
             if (!result.shared_heap)
                 result.host_visible_available = host_visible;
-            result.device_usage = budget.heapUsage[heap];
-            result.device_budget = budget.heapBudget[heap];
             result.vram_available = budget.heapBudget[heap] > budget.heapUsage[heap]
                 ? budget.heapBudget[heap] - budget.heapUsage[heap]
                 : 0;

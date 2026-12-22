@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "shape_memory.h"
 #include "attention_tiles.h"
+#include "attention_layout.h"
 #include "h3_config.h"
 #include "h3ffn.h"
 #include "transformer_tiles.h"
@@ -254,31 +255,36 @@ struct FfnWeightSizes
     std::array<uint64_t, 3> elements;
     uint64_t scales;
     uint64_t conversion_row_alignment;
+    uint64_t hidden_row_alignment;
+    bool cm2;
+    bool cooperative;
 };
 
 FfnWeightSizes ffn_weight_sizes(std::string& error, const AllocationLayout& layout,
-    int rows, uint64_t k, uint64_t n, bool gate, uint64_t rank)
+    int rows, uint64_t k, uint64_t n, ProjectionKind kind, uint64_t rank)
 {
+    const bool gate = kind == ProjectionKind::Gate;
     const uint64_t stride = aligned_memory_bytes(error, rank, 4);
     const uint64_t banks = gate ? 2 : 1;
-    const auto columns = [&](uint64_t width, bool paired, bool live)
+    const auto columns = [&](uint64_t width, ProjectionKind projection, bool live)
     {
         if (width <= INT32_MAX && k <= INT32_MAX && rows > 0)
         {
-            const auto weight = layout.ffn_weight_layout
-                ? layout.ffn_weight_layout(rows, int(k), int(width), paired, live)
-                : FfnWeightLayout {int(width), 0};
+            const auto weight = layout.ffn
+                ? ffn_weight_layout(*layout.ffn, rows, int(k), int(width), projection, live)
+                : FfnWeightLayout { int(width), 0 };
             if (weight.columns > 0 && uint64_t(weight.columns) >= width)
                 return weight;
         }
         error = "invalid FFN weight dimensions";
         return FfnWeightLayout {};
     };
-    const auto base = columns(n, gate, rank != 0);
-    const uint64_t low = rank ? columns(stride, false, true).columns : 0;
-    return {{ multiply(error, multiply(error, banks, base.columns), k), multiply(error, low, k),
-                multiply(error, multiply(error, banks, n), stride) },
-        base.scaled_fp16 ? banks * base.columns : 0, uint64_t(base.conversion_row_alignment)};
+    const auto base = columns(n, kind, rank != 0);
+    const uint64_t low = rank ? columns(stride, ProjectionKind::Adapter, false).columns : 0;
+    return { { multiply(error, multiply(error, banks, base.columns), k), multiply(error, low, k),
+                 multiply(error, multiply(error, banks, n), stride) },
+        base.scaled_fp16 ? banks * base.columns : 0, uint64_t(base.conversion_row_alignment),
+        uint64_t(base.hidden_row_alignment), base.cm2, base.cooperative };
 }
 
 class GraphReplay
@@ -579,11 +585,13 @@ private:
         const MemoryShape& first = input.empty() ? MemoryShape {} : input[0];
         const auto make = [&](std::vector<uint64_t> dimensions, bool packing = true)
         { return shape(std::move(dimensions), first.scalar_bytes, layout_.gpu && packing); };
-        if (node.type == "Gemm")
+        if (node.type == "Gemm" || node.type == "H3Linear")
         {
             const bool constant_a = get(4) != 0, constant_b = get(5) != 0;
 
-            const auto& a_shape = first.dimensions;
+            auto a_shape = first.dimensions;
+            if (node.type == "H3Linear" && get(1) && a_shape.size() == 3)
+                a_shape = { a_shape[0] * a_shape[2], a_shape[1] };
             const auto& b_shape = constant_b ? a_shape : checked_at(error, input, constant_a ? 0 : 1).dimensions;
             if (!error.empty())
                 return {};
@@ -730,26 +738,29 @@ private:
             result.batch = batch;
             return { result };
         }
-        const bool pack_kv = node.type == "H3AttentionLayout";
-        if (pack_kv)
+        if (node.type == "H3AttentionLayout")
         {
-            const bool permute = get(1) != 0;
-            const bool valid = input.size() == (permute ? 1u : 2u)
-                && std::all_of(input.begin(), input.end(), [](const MemoryShape& x)
-                {
-                    return x.dimensions.size() == 3 && x.batch == 1 && x.scalar_bytes == 2
-                        && (x.packing == 1 || x.packing == 4);
-                });
-            if (!valid || (permute ? first.dimensions[0] != kDiTHeadWidth || first.dimensions[1] != kDiTHeads
-                : first.dimensions[0] != 96 || input[1].dimensions[0] != 32
-                    || first.dimensions[1] != input[1].dimensions[1] || first.dimensions[2] != kDiTHeads
-                    || input[1].dimensions[2] != kDiTHeads))
+            const auto mode = get(1);
+            const auto& dims = first.dimensions;
+            if (mode == ViewHeads && dims.size() == 2 && dims[0] == kDiTHeadWidth * kDiTHeads)
             {
-                error = "unsupported attention producer shape at " + node.name;
-                return {};
+                auto view = first;
+                view.dimensions = { kDiTHeadWidth, kDiTHeads, dims[1] };
+                return { view };
             }
+            if (mode == MergeHeads && dims.size() == 3 && dims[0] == kDiTHeadWidth && dims[2] == kDiTHeads)
+                return { make({ kDiTHeadWidth * kDiTHeads, dims[1] }) };
+            if ((mode == PermuteHeads || mode == RotateHeads) && dims.size() == 3
+                && dims[0] == kDiTHeadWidth && dims[1] == kDiTHeads)
+            {
+                if (mode == PermuteHeads || (input.size() == 3 && input[1].dimensions == std::vector<uint64_t> { kDiTRotaryWidth, dims[2], 1 }
+                    && input[2].dimensions == input[1].dimensions))
+                    return { make({ kDiTHeadWidth, dims[2], kDiTHeads }, false) };
+            }
+            error = "unsupported attention layout at " + node.name;
+            return {};
         }
-        if (node.type == "Permute" || (pack_kv && get(1)))
+        if (node.type == "Permute")
         {
             // In ncnn each group moves one axis to the outermost position, then
             // permutes the remaining inner axes in the same order as rank 3.
@@ -777,7 +788,7 @@ private:
                 error = "unsupported permutation at " + node.name;
                 return {};
             }
-            return { make(std::move(dimensions), !pack_kv) };
+            return { make(std::move(dimensions)) };
         }
         if (node.type == "Slice")
         {
@@ -818,7 +829,7 @@ private:
             }
             return result;
         }
-        if (node.type == "Concat" || pack_kv)
+        if (node.type == "Concat")
         {
             auto dimensions = first.dimensions;
             const size_t axis = axis_index(error, first, get(0));
@@ -833,7 +844,7 @@ private:
                     return {};
             }
 
-            return { make(std::move(dimensions), !pack_kv) };
+            return { make(std::move(dimensions)) };
         }
         if (node.type == "Crop")
         {
@@ -1006,8 +1017,8 @@ private:
                 result.scalar_bytes = get(3) == 1 ? 4 : 2;
             return { result };
         }
-        if (node.type == "RMSNorm" || node.type == "LayerNorm" || node.type == "GroupNorm" || node.type == "Swish"
-            || node.type == "GELU" || node.type == "RotaryEmbed" || node.type == "UnaryOp"
+        if (node.type == "H3AdaLN" || node.type == "RMSNorm" || node.type == "LayerNorm" || node.type == "GroupNorm"
+            || node.type == "Swish" || node.type == "GELU" || node.type == "RotaryEmbed" || node.type == "UnaryOp"
             || node.type == "Snake")
             return { first };
         {
@@ -1092,30 +1103,31 @@ private:
 
         const auto temp
             = [&](const MemoryShape& s) { scratch.push_back(allocate(error, s, node.name + " workspace")); };
+        if (layout_.gpu)
+        {
+            // ncnn only allocates partials for wide rows with too few independent groups
+            const auto& dims = input.dimensions;
+            const uint64_t pack = dims.size() == 1 ? 1 : input.packing;
+            const uint64_t sample = input.elements(error) / input.batch;
+            const uint64_t width = dims.size() == 1 ? sample : dims[0];
+            const uint64_t length = dims.size() <= 2 || affine == width ? width
+                : dims.size() == 4 && affine == width * dims[1] ? affine : sample / dims.back();
+            const uint64_t rows = sample / length / pack;
+            const uint64_t local = layout_.norm_reduction_size;
+            if (!local || rows >= layout_.min_subgroup_size || sample > INT32_MAX)
+                return;
+            const uint64_t tiles = (length - 1) / (local * 8) + 1;
+            if (tiles < layout_.min_subgroup_size || tiles > INT32_MAX / local)
+                return;
+            const uint64_t bytes = layer_norm ? (pack == 4 ? 48 : 16) : 4 * pack;
+            temp(shape({ rows * tiles * bytes / 4 }, 4, false));
+            temp(shape({ rows * bytes / 4 }, 4, false));
+            return;
+        }
+
         temp(shape({ groups }, 4, false));
         if (layer_norm)
             temp(shape({ groups }, 4, false));
-        if (layout_.gpu && !layout_.subgroup_reductions)
-        {
-            temp(input);
-            uint64_t length = affine;
-
-            while (length > 1)
-            {
-                length = (length + 3) / 4;
-                temp(shape({ length, groups }, 4, false));
-                // The previous reduction is replaced by the new one. Square and
-                // mean/variance persist until the normalization has finished.
-                if (scratch.size() > static_cast<size_t>(layer_norm ? 5 : 4))
-                {
-                    release(error, scratch[scratch.size() - 2]);
-                    if (!error.empty())
-                        return;
-
-                    scratch.erase(scratch.end() - 2);
-                }
-            }
-        }
         temp(shape({ multiply(error, groups, layer_norm ? 2 : 1) }, 4, false));
         if (!error.empty())
             return;
@@ -1188,7 +1200,8 @@ private:
                     return;
             }
             std::vector<int> groups;
-            auto limits = layout_.direct_attention;
+            auto limits = planes.size() == 4 && valid_keys >= 64 && layout_.optimized_attention.tile
+                ? layout_.optimized_attention : layout_.direct_attention;
             if (!attention_head_groups(planes, valid_keys, limits, groups))
             {
                 limits = layout_.compact_attention;
@@ -1213,6 +1226,8 @@ private:
                         }
             }
             result.push_back(allocate(error, out[0], node.name, false));
+            if (groups.size() > 1)
+                usage_.weight_resets.insert(usage_.execution_order.size());
             if (limits.unpack_heads || limits.scaled_fp16)
                 for (int count : groups)
                 {
@@ -1244,7 +1259,11 @@ private:
                 queries, keys, heads, q.scalar_bytes, flash, q.packing != 1 || k.packing != 1 || v.packing != 1);
         const bool tiled = tile.rows < queries || tile.heads < heads;
         if (tiled)
+        {
+            if (tile.heads < heads || !flash)
+                usage_.weight_resets.insert(usage_.execution_order.size());
             result.push_back(allocate(error, out[0], node.name));
+        }
         if (!error.empty())
             return;
 
@@ -1320,14 +1339,16 @@ private:
         }
         result.push_back(allocate(error, shape({ d, rows }, 2, true), node.name));
         std::vector<Value> workspace;
-        workspace.push_back(allocate(error, shape({ f, tile }, 2, false), node.name + " gated activation"));
+        const auto up = ffn_weight_sizes(error, layout_, cap, d, f, ProjectionKind::Gate, ranks[0]);
+        const auto down = up.cm2 && !ranks[1] ? ProjectionKind::Panel : ProjectionKind::Down;
+        const FfnWeightSizes weights[] = { up, ffn_weight_sizes(error, layout_, cap, f, d, down, ranks[1]) };
+        const uint64_t hidden_rows = aligned_memory_bytes(error, tile, weights[1].hidden_row_alignment);
+        workspace.push_back(allocate(error, shape({ f, hidden_rows }, 2, false), node.name + " gated activation"));
         if (rank)
             workspace.push_back(allocate(error, shape({ rank, tile }, 2, false), node.name + " LoRA rank"));
         if (!error.empty())
             return;
 
-        const FfnWeightSizes weights[] = { ffn_weight_sizes(error, layout_, cap, d, f, true, ranks[0]),
-            ffn_weight_sizes(error, layout_, cap, f, d, false, ranks[1]) };
         const uint64_t conversion_alignment = std::max(weights[0].conversion_row_alignment, weights[1].conversion_row_alignment);
         const auto record = [&](const std::string& suffix, std::vector<size_t> tensors)
         {
@@ -1376,7 +1397,7 @@ private:
         {
             const uint64_t width = std::max(weights[0].conversion_row_alignment ? d : 0, weights[1].conversion_row_alignment ? f : 0);
             const uint64_t padded_rows = aligned_memory_bytes(error, tile, conversion_alignment);
-            workspace.push_back(allocate(error, shape({width, padded_rows}, 2, false), node.name + " packed activation"));
+            workspace.push_back(allocate(error, shape({ width, padded_rows }, 2, false), node.name + " packed activation"));
             if (weights[0].scales)
                 workspace.push_back(allocate(error, shape({tile}, 4, false), node.name + " activation scales"));
         }
@@ -1394,8 +1415,10 @@ private:
                     record(i ? "_down" : "_gate", base[i]);
             }
         }
-        for (const auto& value : workspace)
-            release(error, value);
+        if (!weights[0].cooperative && !weights[1].cooperative)
+            usage_.weight_resets.insert(usage_.execution_order.size());
+        for (auto it = workspace.rbegin(); it != workspace.rend(); ++it)
+            release(error, *it);
     }
 
     void transformer_tiles(std::string& error, size_t index, const std::vector<Value>& inputs, std::vector<Value>& result)
@@ -1518,7 +1541,7 @@ private:
         if (layout_.gpu)
             for (size_t i = 0; i < input_shapes.size(); i++)
             {
-                auto desired = node.type == "Gemm" || node.type == "H3AttentionTiles" || node.type == "H3FFN"
+                auto desired = node.type == "Gemm" || node.type == "H3Linear" || node.type == "H3AttentionTiles" || node.type == "H3FFN"
                     || node.type == "H3AttentionLayout"
                     ? input_shapes[i] : input_shapes[i].packed(node.type != "SDPA");
                 if (layout_.bf16 && (node.integer(error, 31) & 4) && node.type != "Packing")
@@ -1684,7 +1707,7 @@ private:
                 if (count % 4 == 0)
                 {
                     gemm_scratch.push_back(
-                        allocate(error, shape({ count }, layout_.bf16 ? 2 : 4, false), node.name + " bias unpack"));
+                        allocate(error, shape({ count }, out_shapes[0].scalar_bytes, false), node.name + " bias unpack"));
                     if (!error.empty())
                         return;
                 }
@@ -1751,7 +1774,7 @@ private:
             }
             for (const auto& out : out_shapes)
             {
-                bool view = false;
+                bool view = node.type == "H3AttentionLayout" && node.integer(error, 1, 0) == ViewHeads;
                 if (node.type == "Reshape")
                 {
                     const auto& in = checked_at(error, input_shapes, 0);
@@ -1785,7 +1808,32 @@ private:
                 else
                     result.push_back(allocate(error, out, node.name));
             }
-            if (layout_.gpu && node.type == "Gemm")
+            if (layout_.gpu && node.type == "Concat" && out_shapes[0].packing == 4
+                && axis_index(error, out_shapes[0], node.integer(error, 0)) + 1 == out_shapes[0].dimensions.size()
+                && std::any_of(input_shapes.begin(), input_shapes.end(), [](const MemoryShape& input) { return input.packing == 1; }))
+            {
+                const auto unpacked = allocate(error, out_shapes[0].packed(false), node.name + " unpacked output");
+                if (!error.empty())
+                    return;
+                release(error, unpacked);
+            }
+            if (node.type == "H3Linear")
+            {
+                const int k = node.integer(error, 9), n = node.integer(error, 8);
+                const auto weight = ffn_weight_sizes(error, layout_, node.integer(error, 0), k, n,
+                    node.integer(error, 1) ? ProjectionKind::Heads : ProjectionKind::Linear, 0);
+                const auto rows = out_shapes[0].dimensions[1];
+                if (weight.conversion_row_alignment)
+                {
+                    const auto padded = aligned_memory_bytes(error, rows, weight.conversion_row_alignment);
+                    gemm_scratch.push_back(allocate(error, shape({ uint64_t(k), padded }, 2, false), node.name + " packed A"));
+                }
+                if (weight.scales)
+                    gemm_scratch.push_back(allocate(error, shape({ rows }, 4, false), node.name + " activation scales"));
+                if (!error.empty())
+                    return;
+            }
+            else if (layout_.gpu && node.type == "Gemm")
             {
                 const auto tile = gemm_tile(error, graph_, node, layout_);
                 if (!error.empty())
@@ -2576,11 +2624,29 @@ std::vector<WeightAllocation> model_weight_allocations(
             value.source_mapping_scratch = source_mapping->second;
         const auto get = [&](int key, int64_t fallback = 0) { return node.integer(error, key, fallback); };
         const uint64_t scalar = layout.bf16 && !(get(31) & 4) ? 2 : 4;
-        if (node.type == "H3FFN")
+        if (node.type == "H3Linear")
+        {
+            const auto weight = ffn_weight_sizes(error, layout, get(0), get(9), get(8),
+                get(1) ? ProjectionKind::Heads : ProjectionKind::Linear, 0);
+            const uint64_t count = multiply(error, get(9), get(8));
+            const uint64_t compact = multiply(error, count, 2);
+            const uint64_t bytes = multiply(error, weight.elements[0], 2);
+            const uint64_t scales = multiply(error, weight.scales, 4);
+            value.prepared_bf16 = true;
+            value.tensors.push_back(bytes);
+            if (scales)
+                value.tensors.push_back(scales);
+            const uint64_t load = add(error, multiply(error, count, 4),
+                std::max(compact, multiply(error, value.source_mapping_scratch, 2)));
+            const uint64_t pack = add(error, compact, add(error, bytes, scales));
+            value.host_loading_scratch = std::max(load, pack);
+            value.source_mapping_scratch = 0;
+        }
+        else if (node.type == "H3FFN")
         {
             const uint64_t d = get(0), f = get(1);
             value.prepared_bf16 = true;
-            uint64_t raw = 0;
+            uint64_t raw = 0, scales = 0;
             std::vector<uint64_t> repack_source;
             const auto tensor = [&](uint64_t elements, uint64_t packed_elements, uint64_t source, bool repack)
             {
@@ -2596,20 +2662,22 @@ std::vector<WeightAllocation> model_weight_allocations(
             };
             value.source_mapping_scratch = 0;
             const auto down = graph.ffn_down_layers.find(node.name);
+            bool panel = false;
             for (int i = 0; i < 2; i++)
             {
                 const auto mapping = graph.loading_source_mapping.find(
                     i && down != graph.ffn_down_layers.end() ? down->second : node.name);
                 const uint64_t source = mapping == graph.loading_source_mapping.end() ? 0 : mapping->second;
                 const uint64_t k = i ? f : d, n = i ? d : 2 * f, rank = get(3 + i);
-                const auto packed = ffn_weight_sizes(error, layout, get(2, 1024), k, i ? d : f, i == 0, rank);
+                const auto kind = !i ? ProjectionKind::Gate : panel && !rank ? ProjectionKind::Panel : ProjectionKind::Down;
+                const auto packed = ffn_weight_sizes(error, layout, get(2, 1024), k, i ? d : f, kind, rank);
+                panel = packed.cm2;
                 tensor(multiply(error, n, k), packed.elements[0], source, true);
                 if (packed.scales)
                 {
-                    const uint64_t bytes = multiply(error, 4, packed.scales);
-                    value.tensors.push_back(bytes);
+                    scales = multiply(error, 4, packed.scales);
+                    value.tensors.push_back(scales);
                     repack_source.push_back(0);
-                    raw = add(error, raw, bytes);
                 }
                 if (rank)
                 {
@@ -2618,6 +2686,7 @@ std::vector<WeightAllocation> model_weight_allocations(
                     tensor(high, packed.elements[2], aligned_memory_bytes(error, multiply(error, high, 2), 4), rank % 4 != 0);
                 }
             }
+            raw = add(error, raw, scales);
             // create_pipeline repacks one BF16 matrix at a time. At that point
             // the other base and adapter matrices are all present in host memory.
             for (size_t i = 0; i < value.tensors.size(); i++)
@@ -3053,7 +3122,7 @@ WeightMemoryUsage plan_weight_memory(std::string& error, const std::vector<Weigh
         if (!error.empty())
             return {};
 
-        uint64_t group_cpu_cast = 0, remaining = 0;
+        uint64_t group_cpu_cast = 0, remaining = 0, disk_write = 0;
         if (group.prepared_bf16)
             for (uint64_t bytes : group.tensors)
                 remaining = add(error, remaining, bytes);
@@ -3102,7 +3171,11 @@ WeightMemoryUsage plan_weight_memory(std::string& error, const std::vector<Weigh
             else if (host.allocate(error, bytes))
                 location = 1;
             else
-                result.disk_payload = add(error, result.disk_payload, aligned_memory_bytes(error, bytes, layout.buffer_alignment));
+            {
+                const uint64_t size = aligned_memory_bytes(error, bytes, layout.weight_buffer_alignment);
+                result.disk_payload = add(error, result.disk_payload, size);
+                disk_write = add(error, disk_write, size);
+            }
             if (!error.empty())
                 return {};
             placements.push_back(location);
@@ -3111,7 +3184,7 @@ WeightMemoryUsage plan_weight_memory(std::string& error, const std::vector<Weigh
             {
                 // upload_model transfers prepared BF16 and releases each host matrix.
                 result.loading_host_peak = std::max(result.loading_host_peak,
-                    add(error, host.allocated(), add(error, remaining, upload_memory)));
+                    add(error, host.allocated(), add(error, remaining, add(error, upload_memory, disk_write))));
                 remaining -= bytes;
             }
             group_cpu_cast = std::max(group_cpu_cast, bytes);
@@ -3120,10 +3193,11 @@ WeightMemoryUsage plan_weight_memory(std::string& error, const std::vector<Weigh
         {
             // Native packing is FP32, followed by a storage cast and the outstanding upload batch.
             const uint64_t packed_fp32 = layout.bf16 ? multiply(error, group_cpu_cast, 2) : group_cpu_cast;
+            const uint64_t transfer = add(error, upload_memory, disk_write);
             result.loading_host_peak = std::max(result.loading_host_peak,
                 add(error, host.allocated(),
                     add(error, group.source_mapping_scratch,
-                        add(error, packed_fp32, add(error, layout.bf16 ? group_cpu_cast : 0, upload_memory)))));
+                        add(error, packed_fp32, add(error, layout.bf16 ? group_cpu_cast : 0, transfer)))));
         }
         if (!error.empty())
             return {};
@@ -3175,6 +3249,15 @@ WeightMemoryUsage plan_weight_memory(std::string& error, const std::vector<Weigh
             uint64_t weight_pool = 0;
             for (size_t i = begin; i < command.end; i++)
             {
+                // VkCompute::reset releases the last weight group but keeps the pool
+                if (call.weight_resets.count(i))
+                    for (auto& state : states)
+                    {
+                        auto& stream = state.second;
+                        for (const auto& range : stream.current)
+                            stream.release(error, range);
+                        stream.current.clear();
+                    }
                 const auto& name = call.execution_order[i];
                 const auto origin = call.weight_sources.find(name);
                 auto found = by_name.find(origin == call.weight_sources.end() ? name : origin->second);
@@ -3194,26 +3277,28 @@ WeightMemoryUsage plan_weight_memory(std::string& error, const std::vector<Weigh
                         selected.push_back(i);
                 std::vector<uint64_t> current, early;
                 const auto early_found = call.weight_early_tensors.find(name);
-                uint64_t staging = 0, source = 0;
+                uint64_t staging = 0, source = 0, fallback = 0;
                 for (size_t i : selected)
                 {
-                    if (checked_at(error, placements, i) == 0)
+                    const int location = checked_at(error, placements, i);
+                    if (location == 0)
                         continue;
                     const uint64_t bytes = checked_at(error, group.tensors, i);
                     if (!error.empty())
                         return {};
 
                     result.uploaded_bytes = add(error, result.uploaded_bytes, multiply(error, bytes, call.executions));
-                    // A disk-backed tensor's source pages coexist with its upload
-                    // staging during resolve_weights(). Resident host tensors are
-                    // already included in the host weight cache.
-                    if (checked_at(error, placements, i) == 3)
-                    {
+                    if (location == 3)
                         source = add(error, source, bytes);
-                        staging = add(error, staging, layout.allocation_bytes(error, bytes, BufferKind::Transfer));
-                        if (!error.empty())
-                            return {};
+                    if (!layout.mapped_stream_weights)
+                    {
+                        // ncnn may back host weights with CPU memory. In that case resolve_weights
+                        // needs staging in RAM in place of the original host-visible allocation.
+                        uint64_t& transfer = location == 3 ? staging : fallback;
+                        transfer = add(error, transfer, layout.allocation_bytes(error, bytes, BufferKind::Transfer));
                     }
+                    if (!error.empty())
+                        return {};
 
                     if (early_found != call.weight_early_tensors.end()
                         && std::find(early_found->second.begin(), early_found->second.end(), i)
@@ -3233,6 +3318,8 @@ WeightMemoryUsage plan_weight_memory(std::string& error, const std::vector<Weigh
                 for (const auto& state : states)
                     for (bool fence_before : { false, true })
                     {
+                        if (fence_before && state.second.current.empty())
+                            continue;
                         StreamState prepared = state.second;
                         const auto preceding = prepared.current;
                         if (fence_before)
@@ -3253,6 +3340,8 @@ WeightMemoryUsage plan_weight_memory(std::string& error, const std::vector<Weigh
 
                         for (bool fence_between : { false, true })
                         {
+                            if (fence_between && early_buffers.empty())
+                                continue;
                             StreamState candidate = prepared;
                             if (fence_between)
                             {
@@ -3298,7 +3387,7 @@ WeightMemoryUsage plan_weight_memory(std::string& error, const std::vector<Weigh
                     }
                 states = std::move(next);
                 peak.host_staging = std::max(peak.host_staging, staging);
-                peak.host_peak = std::max(peak.host_peak, add(error, staging, source));
+                peak.host_peak = std::max(peak.host_peak, add(error, source, add(error, staging, fallback)));
             }
             peak.device_peak = std::max(peak.device_peak, add(error, command.device_pool, weight_pool));
             begin = command.end;

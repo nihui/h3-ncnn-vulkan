@@ -1,0 +1,96 @@
+// SPDX-License-Identifier: Apache-2.0
+#version 450
+
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_NV_cooperative_matrix2 : require
+
+#ifndef H3FFN_GATE
+#define H3FFN_GATE 0
+#endif
+
+layout(constant_id = 0) const uint head_width = 0;
+
+const uint M = 128;
+#if H3FFN_GATE
+const uint N = 64;
+#else
+const uint N = 128;
+#endif
+const uint K = 16;
+
+layout(binding = 0) readonly buffer A_blob { bfloat16_t A_blob_data[]; };
+layout(binding = 1) readonly buffer B_blob { bfloat16_t B_blob_data[]; };
+layout(binding = 2) writeonly buffer top_blob { bfloat16_t top_blob_data[]; };
+
+layout(push_constant) uniform parameter
+{
+    int GK;
+    int GN;
+    int GM;
+    int input_head_width;
+    int panel_output;
+    int A_elempack;
+    int out_elempack;
+} p;
+
+#if H3FFN_GATE
+float swiglu(const in uint i, const in uint j, const in float up, const in float gate)
+{
+    return up * (gate / (1.f + exp(-gate)));
+}
+#endif
+
+float store_output(const in uint i, const in uint j, const in float value, const in uint mi, const in uint nj)
+{
+    const uint row = mi + j;
+    const uint col = nj + i;
+    if (row < uint(p.GM))
+    {
+        const uint offset = p.out_elempack == 4 ? (row / 4 * uint(p.GN) + col) * 4 + row % 4 : row * uint(p.GN) + col;
+        top_blob_data[offset] = bfloat16_t(value);
+    }
+    return value;
+}
+
+void main()
+{
+    const uint mi = gl_WorkGroupID.y * M;
+    const uint nj = gl_WorkGroupID.x * N;
+    coopmat<float, gl_ScopeWorkgroup, N, M, gl_MatrixUseAccumulator> sum = coopmat<float, gl_ScopeWorkgroup, N, M, gl_MatrixUseAccumulator>(0.f);
+#if H3FFN_GATE
+    coopmat<float, gl_ScopeWorkgroup, N, M, gl_MatrixUseAccumulator> gate = coopmat<float, gl_ScopeWorkgroup, N, M, gl_MatrixUseAccumulator>(0.f);
+#endif
+    tensorLayoutNV<2, gl_CooperativeMatrixClampModeConstantNV> layout_a = createTensorLayoutNV(2, gl_CooperativeMatrixClampModeConstantNV);
+    layout_a = setTensorLayoutDimensionNV(layout_a, uint(p.GM), max(head_width, K));
+    tensorViewNV<2, false, 1, 0> transpose_a = createTensorViewNV(2, false, 1, 0);
+    for (uint kk = 0; kk < uint(p.GK); kk += K)
+    {
+        coopmat<bfloat16_t, gl_ScopeWorkgroup, K, M, gl_MatrixUseB> a;
+        coopmat<bfloat16_t, gl_ScopeWorkgroup, N, K, gl_MatrixUseA> b;
+        if (head_width != 0)
+        {
+            const uint base = kk / head_width * head_width * uint(p.GM);
+            coopMatLoadTensorNV(a, A_blob_data, base, sliceTensorLayoutNV(layout_a, mi, M, kk % head_width, K), transpose_a);
+        }
+        else
+            coopMatLoad(a, A_blob_data, mi * uint(p.GK) + kk * M, M, gl_CooperativeMatrixLayoutRowMajor);
+        const uint offset = (nj * uint(p.GK) + kk * N) * (1 + H3FFN_GATE);
+        coopMatLoad(b, B_blob_data, offset, N, gl_CooperativeMatrixLayoutColumnMajor);
+        sum = coopMatMulAdd(b, a, sum);
+#if H3FFN_GATE
+        coopMatLoad(b, B_blob_data, offset + K * N, N, gl_CooperativeMatrixLayoutColumnMajor);
+        gate = coopMatMulAdd(b, a, gate);
+#endif
+    }
+#if H3FFN_GATE
+    coopMatPerElementNV(sum, sum, swiglu, gate);
+    if (p.panel_output != 0)
+    {
+        coopmat<bfloat16_t, gl_ScopeWorkgroup, N, M, gl_MatrixUseAccumulator> h = coopmat<bfloat16_t, gl_ScopeWorkgroup, N, M, gl_MatrixUseAccumulator>(sum);
+        coopMatStore(h, top_blob_data, mi * uint(p.GN) + nj * M, M, gl_CooperativeMatrixLayoutRowMajor);
+        return;
+    }
+#endif
+    coopMatPerElementNV(sum, sum, store_output, mi, nj);
+}

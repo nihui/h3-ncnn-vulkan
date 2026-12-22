@@ -1,0 +1,120 @@
+// SPDX-License-Identifier: Apache-2.0
+#version 450
+
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_NV_cooperative_matrix2 : require
+
+layout(constant_id = 0) const uint M = 64;
+layout(constant_id = 1) const uint N = 32;
+layout(constant_id = 2) const uint D = 128;
+
+layout(binding = 0) readonly buffer Q_blob { bfloat16_t Q_blob_data[]; };
+layout(binding = 1) readonly buffer K_blob { bfloat16_t K_blob_data[]; };
+layout(binding = 2) readonly buffer V_blob { bfloat16_t V_blob_data[]; };
+layout(binding = 3) writeonly buffer top_blob { bfloat16_t top_blob_data[]; };
+
+layout(push_constant) uniform parameter
+{
+    float scale;
+    int src_seqlen;
+    int dst_seqlen;
+    int num_heads;
+    int Q_cstep;
+    int K_cstep;
+    int V_cstep;
+    int out_cstep;
+    uint packs;
+    uint Q_base;
+    uint K_base;
+    uint V_base;
+    uint out_base;
+} p;
+
+#define SCORE coopmat<float, gl_ScopeWorkgroup, M, N, gl_MatrixUseAccumulator>
+#define OUTPUT coopmat<float, gl_ScopeWorkgroup, M, D, gl_MatrixUseAccumulator>
+
+float larger(const in float a, const in float b) { return max(a, b); }
+float broadcast_value(const in float a, const in float b) { return a; }
+float maximum(const in uint row, const in uint col, const in float a, const in float b) { return max(a, b); }
+float exponential(const in uint row, const in uint col, const in float a) { return exp2(a); }
+float mask_tail(const in uint row, const in uint col, const in float a, const in uint valid) { return col >= valid ? a : -3.402823e+38f; }
+
+void main()
+{
+    const uint head = gl_WorkGroupID.z;
+    const uint row = gl_WorkGroupID.x * M;
+    const uint keys = uint(p.dst_seqlen);
+    tensorLayoutNV<2, gl_CooperativeMatrixClampModeConstantNV> q_layout = createTensorLayoutNV(2, gl_CooperativeMatrixClampModeConstantNV);
+    q_layout = setTensorLayoutDimensionNV(q_layout, uint(p.src_seqlen), D);
+    tensorLayoutNV<2> kv_layout = createTensorLayoutNV(2);
+    kv_layout = setTensorLayoutDimensionNV(kv_layout, keys, D);
+    tensorViewNV<2, false, 1, 0> transpose_k = createTensorViewNV(2, false, 1, 0);
+
+    coopmat<bfloat16_t, gl_ScopeWorkgroup, M, D, gl_MatrixUseA> q;
+    coopMatLoadTensorNV(q, Q_blob_data, p.Q_base * 8 + head * uint(p.Q_cstep), sliceTensorLayoutNV(q_layout, row, M, 0, D));
+    SCORE row_max = SCORE(-3.402823e+38f);
+    SCORE row_sum = SCORE(0.f);
+    OUTPUT o = OUTPUT(0.f);
+    // keep the tail mask outside the main loop
+    uint pos = 0;
+    for (; pos + N <= keys; pos += N)
+    {
+        const uint first = pos;
+        coopmat<bfloat16_t, gl_ScopeWorkgroup, D, N, gl_MatrixUseB> k;
+        coopmat<bfloat16_t, gl_ScopeWorkgroup, N, D, gl_MatrixUseB> v;
+        coopMatLoadTensorNV(k, K_blob_data, p.K_base * 8 + head * uint(p.K_cstep), sliceTensorLayoutNV(kv_layout, first, N, 0, D), transpose_k);
+
+        SCORE s = coopMatMulAdd(q, k, SCORE(0.f));
+
+
+        SCORE next_max;
+        coopMatReduceNV(next_max, s, gl_CooperativeMatrixReduceRowNV, larger);
+        coopMatPerElementNV(next_max, next_max, maximum, row_max);
+        SCORE correction;
+        coopMatPerElementNV(correction, (row_max - next_max) * (p.scale * 1.4426950408889634f), exponential);
+        coopMatPerElementNV(s, (s - next_max) * (p.scale * 1.4426950408889634f), exponential);
+        row_max = next_max;
+        coopmat<bfloat16_t, gl_ScopeWorkgroup, M, N, gl_MatrixUseA> pa = coopmat<bfloat16_t, gl_ScopeWorkgroup, M, N, gl_MatrixUseA>(s);
+        coopmat<bfloat16_t, gl_ScopeWorkgroup, N, N, gl_MatrixUseB> ones = coopmat<bfloat16_t, gl_ScopeWorkgroup, N, N, gl_MatrixUseB>(1.f);
+        SCORE partial = coopMatMulAdd(pa, ones, SCORE(0.f));
+        row_sum = row_sum * correction + partial;
+        OUTPUT factor;
+        coopMatReduceNV(factor, correction, gl_CooperativeMatrixReduceRowNV, broadcast_value);
+        coopMatLoadTensorNV(v, V_blob_data, p.V_base * 8 + head * uint(p.V_cstep), sliceTensorLayoutNV(kv_layout, first, N, 0, D));
+        o = coopMatMulAdd(pa, v, o * factor);
+    }
+    if (pos < keys)
+    {
+        const uint first = keys - N;
+        coopmat<bfloat16_t, gl_ScopeWorkgroup, D, N, gl_MatrixUseB> k;
+        coopmat<bfloat16_t, gl_ScopeWorkgroup, N, D, gl_MatrixUseB> v;
+        coopMatLoadTensorNV(k, K_blob_data, p.K_base * 8 + head * uint(p.K_cstep), sliceTensorLayoutNV(kv_layout, first, N, 0, D), transpose_k);
+
+        SCORE s = coopMatMulAdd(q, k, SCORE(0.f));
+        coopMatPerElementNV(s, s, mask_tail, pos - first);
+
+        SCORE next_max;
+        coopMatReduceNV(next_max, s, gl_CooperativeMatrixReduceRowNV, larger);
+        coopMatPerElementNV(next_max, next_max, maximum, row_max);
+        SCORE correction;
+        coopMatPerElementNV(correction, (row_max - next_max) * (p.scale * 1.4426950408889634f), exponential);
+        coopMatPerElementNV(s, (s - next_max) * (p.scale * 1.4426950408889634f), exponential);
+        row_max = next_max;
+        coopmat<bfloat16_t, gl_ScopeWorkgroup, M, N, gl_MatrixUseA> pa = coopmat<bfloat16_t, gl_ScopeWorkgroup, M, N, gl_MatrixUseA>(s);
+        coopmat<bfloat16_t, gl_ScopeWorkgroup, N, N, gl_MatrixUseB> ones = coopmat<bfloat16_t, gl_ScopeWorkgroup, N, N, gl_MatrixUseB>(1.f);
+        SCORE partial = coopMatMulAdd(pa, ones, SCORE(0.f));
+        row_sum = row_sum * correction + partial;
+        OUTPUT factor;
+        coopMatReduceNV(factor, correction, gl_CooperativeMatrixReduceRowNV, broadcast_value);
+        coopMatLoadTensorNV(v, V_blob_data, p.V_base * 8 + head * uint(p.V_cstep), sliceTensorLayoutNV(kv_layout, first, N, 0, D));
+        o = coopMatMulAdd(pa, v, o * factor);
+    }
+
+    OUTPUT divisor;
+    coopMatReduceNV(divisor, row_sum, gl_CooperativeMatrixReduceRowNV, broadcast_value);
+    for (uint i = 0; i < divisor.length(); i++)
+        divisor[i] = 1.f / divisor[i];
+    coopmat<bfloat16_t, gl_ScopeWorkgroup, M, D, gl_MatrixUseA> result = coopmat<bfloat16_t, gl_ScopeWorkgroup, M, D, gl_MatrixUseA>(o * divisor);
+    coopMatStoreTensorNV(result, top_blob_data, p.out_base * 8 + head * uint(p.out_cstep), sliceTensorLayoutNV(q_layout, row, M, 0, D));
+}

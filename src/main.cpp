@@ -35,7 +35,7 @@ void print_usage()
         "  --lora-scale VALUE                adapter strengths in --lora order (default: 1)\n"
         "  --bake-modulations TYPE           build a bank only: none, video, audio, both\n"
         "  --rough-mode 0|1|2|3              exact, alternate text, alternate full, freeze full (default: 0)\n"
-        "  --kv-cache-mib N                  Vulkan K/V cache ceiling (default: 6144)\n"
+        "  --kv-cache-mib N                  Vulkan K/V cache pool limit (default: 6144)\n"
         "  --ram-budget MiB                  process RAM budget (0=auto, default)\n"
         "  --vram-budget MiB                 Vulkan memory budget (0=auto, default)\n"
         "  --estimate-memory                 calculate the memory plan without running inference\n");

@@ -18,6 +18,7 @@ class Net;
 
 namespace h3
 {
+struct AllocationLayout;
 struct AttentionKernels;
 
 enum class ReferenceKVSource { Active, Prefix, Audio };
@@ -53,6 +54,7 @@ public:
     bool finish(std::string& error);
     bool reuse() const { return reuse_; }
     bool includes_references() const { return mode_ >= 2; }
+    static uint64_t pool_bytes(std::string& error, const AllocationLayout& layout, uint64_t prefix, uint64_t audio);
     static int query_rows(int active) { return (active + 3) & ~3; }
 
     int prepare(int index, const ncnn::VkMat& key, const ncnn::VkMat& value, ReferenceKVInputs& kv,
