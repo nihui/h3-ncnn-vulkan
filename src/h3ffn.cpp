@@ -205,12 +205,12 @@ bool create_projection(Projection& projection, const ncnn::VulkanDevice* device,
             tile.m * tile.sg_m * tile.wg_m, tile.n * tile.sg_n * tile.wg_n, WeightLayout::Cooperative, specs))
             return true;
     }
-    if (options.use_shader_local_memory && limits.maxComputeSharedMemorySize >= (gate ? 3u : 2u) * 8 * 33 * 8
+    const int sg = info.subgroup_size();
+    if (options.use_shader_local_memory && sg <= 64 && limits.maxComputeSharedMemorySize >= (gate ? 3u : 2u) * 8 * 33 * 8
         && compile(ffn_shaders[gate][live], 8, 8, 0, 32, 32, WeightLayout::Channels4))
         return true;
     options.use_shader_local_memory = false;
     const auto required = VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_SHUFFLE_BIT;
-    const int sg = info.subgroup_size();
     const bool shuffle = info.vendor_id() != 0x5143 || info.queryMaintenance4Features().maintenance4;
     if (options.use_subgroup_ops && shuffle && (sg == 32 || sg == 64)
         && (info.querySubgroupProperties().supportedStages & VK_SHADER_STAGE_COMPUTE_BIT)
@@ -222,7 +222,9 @@ bool create_projection(Projection& projection, const ncnn::VulkanDevice* device,
         if (compile(ffn_sg_shaders[gate][live], sg, 1, sg, 32, sg / 2, WeightLayout::Channels4, specs))
             return true;
     }
-    return compile(ffn_shaders[gate][live], 8, 8, 0, 32, 32, WeightLayout::Transposed);
+    // keep eight rows and cover at least one subgroup in the direct kernel
+    const int lx = std::max(8, sg / 8);
+    return compile(ffn_shaders[gate][live], lx, 8, 0, 32, lx * 4, WeightLayout::Transposed);
 }
 
 std::unique_ptr<ncnn::Pipeline> create_pack_a_pipeline(const Projection& projection, const ncnn::VulkanDevice* device,

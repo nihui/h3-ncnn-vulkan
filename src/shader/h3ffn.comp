@@ -178,16 +178,16 @@ shared lfpvec4 tmp_gate[8][33];
 
 void main()
 {
-    int lx = int(gl_LocalInvocationID.x);
-    int ly = int(gl_LocalInvocationID.y);
-    int col = (int(gl_WorkGroupID.x) * 8 + lx) * 4;
-    int row = (int(gl_WorkGroupID.y) * 8 + ly) * 4;
+    int col = int(gl_GlobalInvocationID.x) * 4;
+    int row = int(gl_GlobalInvocationID.y) * 4;
 
     afpmat4 up = afpmat4(0.f);
     afpmat4 gate = afpmat4(0.f);
 #if NCNN_shader_local_memory
     // Each invocation loads a 4 x 4 square; in shared memory each vector
     // holds four rows or columns that take part in the same outer product.
+    int lx = int(gl_LocalInvocationID.x);
+    int ly = int(gl_LocalInvocationID.y);
     int load_col = (int(gl_WorkGroupID.x) * 8 + ly) * 4;
     for (int kb = 0; kb < p.k; kb += 32)
     {
