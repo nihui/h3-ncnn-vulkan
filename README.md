@@ -36,21 +36,27 @@ h3-ncnn-vulkan uses [ncnn project](https://github.com/Tencent/ncnn) as the unive
 </table>
 
 minimax-h3 text-to-video 832x480, 124 frames, 14GiB RAM budget
+
 |dit transformer 2nd step(s/it) less is better|RX9060XT|RTX3060|
 |:-:|:-:|:-:|
-|stable-diffusion.cpp (vulkan) 20261127|83.81|375.59|
-|h3-ncnn-vulkan 20261210|33.24|78.50|
+|ComfyUI (ROCm / CUDA) 20261222|23.02|41.32|
+|DiffSynth-Studio (ROCm / CUDA) 20261222|25.17|45.87|
+|stable-diffusion.cpp (vulkan) 20261222|19.12|41.49|
+|h3-ncnn-vulkan 20261222|16.52|40.40|
 
 minimax-h3 FL2VA 832x480, 56 frames, 14GiB RAM budget
-|dit transformer step(s/it) less is better|RX9060XT|
-|:-:|:-:|
-|stable-diffusion.cpp (vulkan) 20261127|46.19|
-|h3-ncnn-vulkan 20261210 rough-mode 0|18.31|
-|h3-ncnn-vulkan 20261210 rough-mode 1|17.79|
-|h3-ncnn-vulkan 20261210 rough-mode 2|16.73|
-|h3-ncnn-vulkan 20261210 rough-mode 3|14.37|
 
-The h3-ncnn-vulkan timings use the 50-point schedule, a 14 GiB RAM limit with swap disabled, and VRAM budgets of 15,872 MiB on RX 9060 XT and 11,776 MiB on RTX 3060. FL2VA timings are the mean of the third and fourth DiT forwards.
+|dit transformer step(s/it) less is better|RX9060XT|RTX3060|
+|:-:|:-:|:-:|
+|ComfyUI (ROCm / CUDA) 20261222|12.55|22.28|
+|DiffSynth-Studio (ROCm / CUDA) 20261222|13.73|26.51|
+|stable-diffusion.cpp (vulkan) 20261222|11.23|23.58|
+|h3-ncnn-vulkan 20261222 rough-mode 0|8.62|21.68|
+|h3-ncnn-vulkan 20261222 rough-mode 1|9.57|22.49|
+|h3-ncnn-vulkan 20261222 rough-mode 2|10.11|22.77|
+|h3-ncnn-vulkan 20261222 rough-mode 3|10.18|22.12|
+
+ComfyUI 2fc2157 and DiffSynth-Studio 7e0e517 use ROCm on RX 9060 XT and CUDA on RTX 3060. All four frameworks use the 50-point schedule and a 14 GiB RAM limit with swap disabled. The requested VRAM budgets were 15,872 MiB on RX 9060 XT and 11,776 MiB on RTX 3060. After reserving space for the driver, H3 used planning limits of 15,747 MiB and 11,328 MiB respectively. FL2VA timings are the mean of the third and fourth DiT forwards.
 
 ## Download
 
@@ -148,29 +154,31 @@ T2VA and FL2VA share the DiT in `transformer/fl2va/`. Ref2VA uses `transformer/r
 - Additional disk space for streamed weights. Set `H3_WEIGHT_TMPDIR` to a disk-backed directory with tens of GiB free when paging.
 - RAM and VRAM for the requested resolution, frame count, prompt and references.
 
-The table gives RAM and VRAM budgets for disk weight streaming. Each pair is rounded up to a multiple of 128 MiB and checked together with `--estimate-memory` with discrete Vulkan memory layouts. Entries above the available device memory describe the requirements of the graph. Other Vulkan devices may select a different attention path.
+At runtime, H3 leaves 5% of currently available VRAM for the driver, up to 500 MiB. A lower `--vram-budget` applies without a further deduction.
+
+The table gives RAM and VRAM budgets for disk weight streaming. For RAM and VRAM separately, we took the higher minimum reported on RX 9060 XT and RTX 3060, rounded it up to the next multiple of 128 MiB and checked each budget pair with `--estimate-memory` on both GPUs. Entries above the available device memory describe the requirements of the graph. Other Vulkan devices may select a different attention path.
 
 | Output resolution | Frames | Duration | RAM budget (MiB) | VRAM budget (MiB) |
 |---|---:|---:|---:|---:|
-| 640 × 352 | 56 | 2.33 s | 1408 | 1408 |
-| 640 × 352 | 124 | 5.17 s | 1408 | 2304 |
-| 640 × 352 | 243 | 10.13 s | 1408 | 3712 |
-| 832 × 480 | 56 | 2.33 s | 1408 | 2048 |
-| 832 × 480 | 124 | 5.17 s | 1408 | 3584 |
-| 832 × 480 | 243 | 10.13 s | 1408 | 5760 |
-| 1024 × 1024 | 124 | 5.17 s | 1664 | 7424 |
-| 1280 × 736 | 56 | 2.33 s | 1664 | 3584 |
-| 1280 × 736 | 124 | 5.17 s | 1664 | 6784 |
-| 1280 × 736 | 243 | 10.13 s | 1664 | 12416 |
-| 1920 × 1088 | 56 | 2.33 s | 3072 | 6784 |
-| 1920 × 1088 | 124 | 5.17 s | 3200 | 13952 |
-| 1920 × 1088 | 243 | 10.13 s | 3200 | 26496 |
-| 640 × 352 | 489 (joined) | 20.38 s | 1536 | 3072 |
-| 1280 × 736 | 489 (joined) | 20.38 s | 1792 | 9984 |
+| 640 × 352 | 56 | 2.33 s | 1408 | 1280 |
+| 640 × 352 | 124 | 5.17 s | 1408 | 1792 |
+| 640 × 352 | 243 | 10.13 s | 1408 | 2944 |
+| 832 × 480 | 56 | 2.33 s | 1408 | 1792 |
+| 832 × 480 | 124 | 5.17 s | 1408 | 2944 |
+| 832 × 480 | 243 | 10.13 s | 1408 | 3968 |
+| 1024 × 1024 | 124 | 5.17 s | 1664 | 5120 |
+| 1280 × 736 | 56 | 2.33 s | 1664 | 2816 |
+| 1280 × 736 | 124 | 5.17 s | 1664 | 4608 |
+| 1280 × 736 | 243 | 10.13 s | 1664 | 8320 |
+| 1920 × 1088 | 56 | 2.33 s | 3072 | 4736 |
+| 1920 × 1088 | 124 | 5.17 s | 3200 | 9344 |
+| 1920 × 1088 | 243 | 10.13 s | 3200 | 17408 |
+| 640 × 352 | 489 (joined) | 20.38 s | 1536 | 2176 |
+| 1280 × 736 | 489 (joined) | 20.38 s | 1792 | 6784 |
 
 The estimates use the prompt in the memory example below, 24 fps, the default 50 scheduler points, a portable BF16 modulation bank, rough mode 0 and WebM output. Single-segment rows use T2VA. Joined rows use FL2VA with four image keyframes and segments of 158, 158 and 175 frames.
 
-The DiT fuses the gate and up projections in each feed-forward block. The planner selects how many token rows to process at once and which paged weights to keep between tiles. AdaLN processes up to 1024 token rows at a time. Flash attention covers all query rows and streams the full key and value sequence. On long sequences it splits work across head groups and dispatches to fit Vulkan buffer and device limits. In rough mode it can read cached and active keys and values separately. The standard attention path sizes its query tiles for a 128 MiB score buffer target.
+The DiT fuses the gate and up projections in each feed-forward block. The planner selects how many token rows to process at once and which paged weights to keep between tiles. Where supported, fused AdaLN reads modulation parameters directly from the table without expanding them for every token. Flash attention covers all query rows and streams the full key and value sequence. On long sequences it splits work across head groups and dispatches to fit Vulkan buffer and device limits. In rough mode it can read cached and active keys and values separately. The standard attention path sizes its query tiles for a 128 MiB score buffer target.
 
 The planner uses the ncnn graph, tensor sizes and allocation lifetimes on the selected Vulkan device, including DiT tiles, video VAE tiles and the modulation producer when a bank needs baking. The OS and Vulkan driver need additional capacity. With the bundled ncnn revision, mapped weight pages can stay resident during disk paging, so process RAM can exceed the planning budget.
 
@@ -244,7 +252,7 @@ h3-ncnn-vulkan -t fl2va -i first.png --rough-mode 2 \
     -s 384,256 -f 124 -o rough.webm
 ```
 
-Rough modes reuse K/V and can change movement and sound. Active rows attend to the full K/V sequence. `--kv-cache-mib` caps the cache for the clip at 6144 MiB by default.
+Rough modes reuse K/V and can change movement and sound. Active rows attend to the full K/V sequence. `--kv-cache-mib` limits the Vulkan cache pool, including unused space in its allocation blocks, to 6144 MiB per clip by default.
 
 | Mode | Cached K/V rows | Refresh forwards |
 | --- | --- | --- |
@@ -345,7 +353,7 @@ Usage: h3-ncnn-vulkan [options]
   --lora-scale VALUE                adapter strengths in --lora order (default: 1)
   --bake-modulations TYPE           build a bank only: none, video, audio, both
   --rough-mode 0|1|2|3              exact, alternate text, alternate full, freeze full (default: 0)
-  --kv-cache-mib N                  Vulkan K/V cache ceiling (default: 6144)
+  --kv-cache-mib N                  Vulkan K/V cache pool limit (default: 6144)
   --ram-budget MiB                  process RAM budget (0=auto, default)
   --vram-budget MiB                 Vulkan memory budget (0=auto, default)
   --estimate-memory                 calculate the memory plan without running inference
