@@ -4,6 +4,7 @@
 #include "h3_config.h"
 #include "lora.h"
 #include "runtime.h"
+#include "video_io.h"
 
 #include <cstdint>
 #include <string>
@@ -56,6 +57,9 @@ struct GenerateRequest
     int reference_short_edge = 2048;
     int reference_video_short_edge = 768;
     uint64_t seed = 42;
+    int msmf_bitrate = 4000000;
+    MsmfCodecMode msmf_codec = MsmfCodecMode::Auto;
+    MsmfEncoderMode msmf_encoder = MsmfEncoderMode::Auto;
 };
 
 bool generate(std::string& error, const RuntimeConfig& config, const GenerateRequest& request);
