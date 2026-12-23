@@ -31,6 +31,8 @@ struct MemorySnapshot
     uint64_t vram_available = 0;
     uint64_t host_visible_available = UINT64_MAX;
     bool shared_heap = false;
+    // MoltenVK on discrete GPUs: device heap usage counts every MTLBuffer, so it is not device-local usage
+    bool device_usage_unknown = false;
     uint64_t disk_available = UINT64_MAX;
     std::string disk_directory;
 };

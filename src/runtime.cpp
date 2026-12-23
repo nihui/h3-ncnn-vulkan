@@ -324,6 +324,16 @@ MemorySnapshot query_memory(std::string& error, const ncnn::VulkanDevice* device
             result.vram_available = budget.heapBudget[heap] > budget.heapUsage[heap]
                 ? budget.heapBudget[heap] - budget.heapUsage[heap]
                 : 0;
+            // MoltenVK reports MTLDevice.currentAllocatedSize as the device-local heap usage. On a discrete GPU
+            // that also counts host-visible (shared/managed) weight buffers, and its system heap budget follows
+            // free pages, which file cache drains while weights load. Neither tracks device-local memory.
+            if (info.driver_id() == VK_DRIVER_ID_MOLTENVK && !result.shared_heap)
+            {
+                result.device_usage_unknown = true;
+                result.device_usage = 0;
+                result.vram_available = budget.heapBudget[heap];
+                result.host_visible_available = result.ram_available;
+            }
         }
     }
 #else
